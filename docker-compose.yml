@@ -1,0 +1,46 @@
+services:
+  redroid-x4pro:
+    image: ${REDROID_IMAGE:-redroid/redroid:12.0.0_64only-latest}
+    container_name: redroid-x4pro
+    restart: unless-stopped
+    privileged: true
+    mem_limit: 2g
+    shm_size: 256m
+    volumes:
+      - ${CARRELCAST_DATA_DIR:-/mnt/user/appdata/carrelcast}/redroid-x4pro-data:/data
+    command:
+      - androidboot.redroid_width=${DEFAULT_WIDTH:-480}
+      - androidboot.redroid_height=${DEFAULT_HEIGHT:-800}
+      - androidboot.redroid_dpi=${DEFAULT_DPI:-219}
+      - androidboot.redroid_fps=15
+      - androidboot.redroid_gpu_mode=guest
+      - androidboot.use_memfd=1
+    networks:
+      - carrelcast
+
+  carrelcast-bridge:
+    build:
+      context: ./bridge
+      dockerfile: Dockerfile
+    image: carrelcast-bridge:local
+    container_name: carrelcast-bridge
+    restart: unless-stopped
+    depends_on:
+      - redroid-x4pro
+    mem_limit: 512m
+    env_file:
+      - path: ${CARRELCAST_DATA_DIR:-/mnt/user/appdata/carrelcast}/.env
+        required: false
+    environment:
+      ADB_TARGET: ${ADB_TARGET:-redroid-x4pro:5555}
+      CACHE_DIR: /data/cache
+    ports:
+      - "${BRIDGE_PORT:-8780}:8780"
+    volumes:
+      - ${CARRELCAST_DATA_DIR:-/mnt/user/appdata/carrelcast}/cache:/data/cache
+    networks:
+      - carrelcast
+
+networks:
+  carrelcast:
+    name: carrelcast
