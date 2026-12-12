@@ -502,10 +502,20 @@ class AdbManager:
             package = str(payload.get("package", "")).strip()
             if not PACKAGE_RE.fullmatch(package):
                 raise ValueError(f"Invalid Android package name: {package}")
-            await self.shell(
-                f"monkey -p {package} -c android.intent.category.LAUNCHER 1",
-                timeout=10.0,
-            )
+            resolved = await self.shell(f"pm resolve-activity --brief {package}", timeout=10.0)
+            component = ""
+            for line in reversed(resolved.splitlines()):
+                cand = line.strip()
+                if "/" in cand and not cand.startswith("priority="):
+                    component = cand
+                    break
+            if component:
+                await self.shell(f"am start -n {shlex.quote(component)}", timeout=20.0)
+            else:
+                await self.shell(
+                    f"monkey -p {package} -c android.intent.category.LAUNCHER 1",
+                    timeout=25.0,
+                )
         else:
             raise ValueError(f"Unsupported input type: {input_type}")
 
