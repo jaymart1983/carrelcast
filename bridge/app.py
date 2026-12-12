@@ -233,6 +233,7 @@ class AdbManager:
             "fontScale": 1.0,
         }
         self._connect_lock = asyncio.Lock()
+        self._server_started: bool = False
         self._apps_cache: list[dict[str, Any]] = [
             {**app, "installed": False} for app in CORE_APPS
         ]
@@ -281,6 +282,12 @@ class AdbManager:
     async def ensure_connected(self, force_reconnect: bool = False) -> bool:
         async with self._connect_lock:
             was_connected = self.connected
+            if not self._server_started:
+                try:
+                    await self._run_adb("start-server", timeout=15.0)
+                    self._server_started = True
+                except AdbError as exc:
+                    logger.warning("adb start-server failed: %s", exc)
             if not force_reconnect:
                 if await self._is_device_online():
                     self.connected = True
@@ -288,11 +295,16 @@ class AdbManager:
                         await self.unlock_and_keep_awake()
                     return True
             try:
-                await self._run_adb("connect", self.target, timeout=6.0)
+                await self._run_adb("connect", self.target, timeout=10.0)
             except AdbError as exc:
                 logger.warning("adb connect failed: %s", exc)
                 self.connected = False
                 self.keyguard_unlocked = False
+                self._server_started = False
+                try:
+                    await self._run_adb("kill-server", timeout=5.0)
+                except AdbError:
+                    pass
                 return False
             online = await self._is_device_online()
             self.connected = online
