@@ -300,6 +300,128 @@ _CATALOG_SCRAPE_JS = """
 }
 """
 
+_NON_TEXT_INPUT_TYPES: frozenset[str] = frozenset(
+    {
+        "button",
+        "submit",
+        "reset",
+        "checkbox",
+        "radio",
+        "hidden",
+        "range",
+        "file",
+        "image",
+        "color",
+    }
+)
+
+_ALLOWED_INPUT_TYPES: frozenset[str] = frozenset(
+    {
+        "email",
+        "password",
+        "search",
+        "tel",
+        "number",
+        "url",
+        "text",
+    }
+)
+
+_FOCUSED_INPUT_JS = """
+(requireFocus) => {
+  const NON_TEXT = new Set([
+    'button', 'submit', 'reset', 'checkbox', 'radio',
+    'hidden', 'range', 'file', 'image', 'color'
+  ]);
+  const ALLOWED = new Set([
+    'email', 'password', 'search', 'tel', 'number', 'url', 'text'
+  ]);
+  const INPUTMODE_MAP = {
+    email: 'email',
+    tel: 'tel',
+    url: 'url',
+    search: 'search',
+    numeric: 'number',
+    decimal: 'number',
+  };
+  if (requireFocus && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+    return { focused: false, inputType: 'text', placeholder: '' };
+  }
+  let doc = document;
+  let el = doc ? doc.activeElement : null;
+  let depth = 0;
+  while (el && depth < 10) {
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'iframe' || tag === 'frame') {
+      try {
+        const childDoc = el.contentDocument || (el.contentWindow && el.contentWindow.document);
+        if (!childDoc || childDoc === doc) {
+          return { focused: false, inputType: 'text', placeholder: '', crossOriginFrame: true };
+        }
+        doc = childDoc;
+        el = doc.activeElement;
+        depth += 1;
+        continue;
+      } catch (_) {
+        return { focused: false, inputType: 'text', placeholder: '', crossOriginFrame: true };
+      }
+    }
+    if (el.shadowRoot && el.shadowRoot.activeElement && el.shadowRoot.activeElement !== el) {
+      el = el.shadowRoot.activeElement;
+      depth += 1;
+      continue;
+    }
+    break;
+  }
+  if (!el) {
+    return { focused: false, inputType: 'text', placeholder: '' };
+  }
+  const getAttr = (node, name) => (typeof node.getAttribute === 'function' ? (node.getAttribute(name) || '') : '');
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'input') {
+    if (el.disabled || el.readOnly) {
+      return { focused: false, inputType: 'text', placeholder: '' };
+    }
+    const rawType = String(getAttr(el, 'type') || el.type || 'text').toLowerCase().trim() || 'text';
+    if (NON_TEXT.has(rawType)) {
+      return { focused: false, inputType: 'text', placeholder: '' };
+    }
+    let inputType = ALLOWED.has(rawType) ? rawType : 'text';
+    if (inputType === 'text') {
+      const mode = String(getAttr(el, 'inputmode') || el.inputMode || '').toLowerCase().trim();
+      if (INPUTMODE_MAP[mode]) {
+        inputType = INPUTMODE_MAP[mode];
+      }
+    }
+    const placeholder = String(getAttr(el, 'placeholder') || getAttr(el, 'aria-label') || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    return { focused: true, inputType, placeholder };
+  }
+  if (tag === 'textarea') {
+    if (el.disabled || el.readOnly) {
+      return { focused: false, inputType: 'text', placeholder: '' };
+    }
+    const placeholder = String(getAttr(el, 'placeholder') || getAttr(el, 'aria-label') || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    return { focused: true, inputType: 'text', placeholder };
+  }
+  if (el.isContentEditable) {
+    const placeholder = String(
+      getAttr(el, 'placeholder') || getAttr(el, 'data-placeholder') || getAttr(el, 'aria-label') || ''
+    )
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    return { focused: true, inputType: 'text', placeholder };
+  }
+  return { focused: false, inputType: 'text', placeholder: '' };
+}
+"""
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -836,17 +958,69 @@ class BrowserManager:
         await self._apply_zoom(page)
         await self.refresh_page_meta()
 
-    async def _is_editable_focused(self, page: Any) -> bool:
+    @staticmethod
+    def _normalize_focused_input_info(raw: Any) -> dict[str, Any]:
+        unfocused: dict[str, Any] = {
+            "type": "input_focus",
+            "focused": False,
+            "inputType": "text",
+            "placeholder": "",
+        }
+        if not isinstance(raw, dict) or not raw.get("focused"):
+            return unfocused
+        raw_type = str(raw.get("inputType") or "text").strip().lower()
+        if raw_type in _NON_TEXT_INPUT_TYPES:
+            return unfocused
+        input_type = raw_type if raw_type in _ALLOWED_INPUT_TYPES else "text"
+        placeholder = str(raw.get("placeholder") or "").strip()[:120]
+        return {
+            "type": "input_focus",
+            "focused": True,
+            "inputType": input_type,
+            "placeholder": placeholder,
+        }
+
+    async def get_focused_input_info(self, page: Any = None) -> dict[str, Any]:
+        unfocused: dict[str, Any] = {
+            "type": "input_focus",
+            "focused": False,
+            "inputType": "text",
+            "placeholder": "",
+        }
         try:
-            return bool(
-                await page.evaluate(
-                    "() => { const el = document.activeElement; if (!el) return false; "
-                    "const tag = (el.tagName || '').toLowerCase(); "
-                    "return tag === 'input' || tag === 'textarea' || !!el.isContentEditable; }"
-                )
+            target_page = page
+            if target_page is None:
+                if not self.ready or self._context is None:
+                    return unfocused
+                target_page = await self._ensure_active_page()
+            raw = await asyncio.wait_for(
+                target_page.evaluate(_FOCUSED_INPUT_JS, False),
+                timeout=1.5,
             )
-        except Exception:
-            return False
+            if isinstance(raw, dict) and raw.get("crossOriginFrame"):
+                main_frame = getattr(target_page, "main_frame", None)
+                for frame in getattr(target_page, "frames", []) or []:
+                    if frame is main_frame:
+                        continue
+                    try:
+                        child_raw = await asyncio.wait_for(
+                            frame.evaluate(_FOCUSED_INPUT_JS, True),
+                            timeout=0.5,
+                        )
+                    except Exception:
+                        continue
+                    child_info = self._normalize_focused_input_info(child_raw)
+                    if child_info["focused"]:
+                        return child_info
+                return unfocused
+            return self._normalize_focused_input_info(raw)
+        except Exception as exc:
+            logger.debug("Focused input inspection skipped: %s", exc)
+            return unfocused
+
+    async def _is_editable_focused(self, page: Any) -> bool:
+        info = await self.get_focused_input_info(page)
+        return bool(info.get("focused", False))
 
     async def send_input(self, payload: dict[str, Any]) -> None:
         input_type = payload.get("type")
@@ -2278,12 +2452,15 @@ async def api_input(req: InputRequest) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc))
     if req.type in ("launch", "navigate", "reload", "back", "forward", "tap"):
         await catalog_manager.maybe_opportunistic_sync()
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "type": req.type,
         "currentUrl": browser_manager.cached_url(),
         "pageTitle": browser_manager.page_title,
     }
+    if req.type == "tap":
+        result["inputFocus"] = await browser_manager.get_focused_input_info()
+    return result
 
 
 @app.post("/api/display/text-size", dependencies=[Depends(require_auth)])
@@ -2467,6 +2644,25 @@ async def ws_stream(
         "preview1bit": bool(preview1bit),
         "renderMode": renderMode,
     }
+    ws_send_lock = asyncio.Lock()
+
+    async def send_bytes_locked(data: bytes) -> None:
+        async with ws_send_lock:
+            await websocket.send_bytes(data)
+
+    async def send_json_locked(data: dict[str, Any]) -> None:
+        async with ws_send_lock:
+            await websocket.send_json(data)
+
+    try:
+        initial_focus = await browser_manager.get_focused_input_info()
+        if initial_focus.get("focused"):
+            await send_json_locked(initial_focus)
+    except WebSocketDisconnect:
+        await capture_manager.leave_interactive()
+        return
+    except Exception as exc:
+        logger.debug("Initial input_focus check skipped: %s", exc)
 
     async def frame_sender() -> None:
         while True:
@@ -2484,9 +2680,9 @@ async def ws_stream(
                         quality=int(stream_opts["quality"]),
                         timeout=6.0,
                     )
-                await websocket.send_bytes(payload)
+                await send_bytes_locked(payload)
             except BrowserError as exc:
-                await websocket.send_json({"type": "error", "detail": str(exc)})
+                await send_json_locked({"type": "error", "detail": str(exc)})
                 await asyncio.sleep(1.0)
                 continue
             interval = 1.0 / max(0.5, min(15.0, float(stream_opts["fps"])))
@@ -2513,10 +2709,21 @@ async def ws_stream(
                         stream_opts["renderMode"] = msg["renderMode"]
                     continue
                 await browser_manager.send_input(msg)
+                if msg.get("type") in (
+                    "tap",
+                    "key",
+                    "navigate",
+                    "launch",
+                    "back",
+                    "forward",
+                    "reload",
+                ):
+                    focus_info = await browser_manager.get_focused_input_info()
+                    await send_json_locked(focus_info)
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-                await websocket.send_json({"type": "error", "detail": str(exc)})
+                await send_json_locked({"type": "error", "detail": str(exc)})
             except BrowserError as exc:
-                await websocket.send_json({"type": "error", "detail": str(exc)})
+                await send_json_locked({"type": "error", "detail": str(exc)})
 
     sender_task = asyncio.create_task(frame_sender())
     receiver_task = asyncio.create_task(input_receiver())

@@ -34,6 +34,8 @@ class FakeMouse:
 
     async def click(self, x: int, y: int) -> None:
         self.page.events.append(("click", x, y))
+        if self.page.tap_focus_handler is not None:
+            self.page.focused_input = self.page.tap_focus_handler(x, y)
         self.page.advance_frame()
 
     async def move(self, x: int, y: int, steps: int = 1) -> None:
@@ -74,6 +76,8 @@ class FakePage:
         self.history: list[str] = [self.url]
         self.history_idx = 0
         self.events: list[tuple[Any, ...]] = []
+        self.focused_input: dict[str, Any] | None = None
+        self.tap_focus_handler: Any = None
         self.mouse = FakeMouse(self)
         self.keyboard = FakeKeyboard(self)
 
@@ -95,9 +99,11 @@ class FakePage:
         self._title = f"Title: {url}"
         self.history = self.history[: self.history_idx + 1] + [url]
         self.history_idx = len(self.history) - 1
+        self.focused_input = None
         self.events.append(("goto", url))
 
     async def reload(self, wait_until: str = "domcontentloaded", timeout: int = 20000) -> None:
+        self.focused_input = None
         self.events.append(("reload", self.url))
 
     async def go_back(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> Any:
@@ -106,6 +112,7 @@ class FakePage:
             self.history_idx -= 1
             self.url = self.history[self.history_idx]
             self._title = f"Title: {self.url}"
+            self.focused_input = None
             return {"ok": True}
         return None
 
@@ -115,6 +122,7 @@ class FakePage:
             self.history_idx += 1
             self.url = self.history[self.history_idx]
             self._title = f"Title: {self.url}"
+            self.focused_input = None
             return {"ok": True}
         return None
 
@@ -124,7 +132,9 @@ class FakePage:
             self.events.append(("zoom", self.zoom))
             return None
         if "activeElement" in script:
-            return False
+            if self.focused_input is None:
+                return {"focused": False, "inputType": "text", "placeholder": ""}
+            return dict(self.focused_input)
         if "library-item-option-" in script:
             return getattr(self, "scrape_payload", {"site": "kindle", "url": self.url, "books": []})
         return None
@@ -348,8 +358,21 @@ def test_frame_preview1bit_modes_and_ws_stream(test_client):
         frame_bytes = ws.receive_bytes()
         assert frame_bytes[:2] == b"\xff\xd8"  # JPEG SOI
         ws.send_text(json.dumps({"type": "launch", "package": "libby"}))
-        # Confirm command processed cleanly without closing WS
-        frame_bytes_2 = ws.receive_bytes()
+        # Confirm command processed cleanly, input_focus event sent, and frames keep streaming
+        saw_focus_event = False
+        frame_bytes_2 = b""
+        for _ in range(10):
+            msg = ws.receive()
+            if msg.get("text"):
+                evt = json.loads(msg["text"])
+                if evt.get("type") == "input_focus":
+                    assert evt["focused"] is False
+                    saw_focus_event = True
+            elif msg.get("bytes"):
+                frame_bytes_2 = msg["bytes"]
+            if saw_focus_event and len(frame_bytes_2) > 100:
+                break
+        assert saw_focus_event is True
         assert len(frame_bytes_2) > 100
     assert fake_browser.fake_page.url == "https://libbyapp.com"
 
@@ -642,4 +665,140 @@ def test_catalog_sync_merge_and_prepare_workflow(test_client):
     assert manual_entry["title"] == "Manual Capture"
     assert manual_entry["status"] == "ready"
     assert manual_entry["complete"] is True
+
+
+def _receive_next_input_focus(ws: Any, max_messages: int = 12) -> dict[str, Any]:
+    for _ in range(max_messages):
+        msg = ws.receive()
+        if msg.get("text"):
+            parsed = json.loads(msg["text"])
+            if parsed.get("type") == "input_focus":
+                return parsed
+    raise AssertionError("Did not receive input_focus JSON frame over WebSocket")
+
+
+def test_input_focus_detection_ws_and_rest(test_client):
+    client, fake_browser, _ = test_client
+    page = fake_browser.fake_page
+
+    def handle_tap(x: int, y: int) -> dict[str, Any] | None:
+        if y == 100:
+            return {"focused": True, "inputType": "email", "placeholder": "Email address"}
+        if y == 200:
+            return {"focused": True, "inputType": "password", "placeholder": "Password"}
+        if y == 300:
+            # Non-text <input type="button"> must always normalize to focused: False
+            return {"focused": True, "inputType": "button", "placeholder": "Continue"}
+        return {"focused": False, "inputType": "text", "placeholder": ""}
+
+    page.tap_focus_handler = handle_tap
+
+    # 1. Verify POST /api/input returns inputFocus on tap (email, password, button -> unfocused)
+    r_email = client.post("/api/input", json={"type": "tap", "x": 200, "y": 100})
+    assert r_email.status_code == 200
+    assert r_email.json()["inputFocus"] == {
+        "type": "input_focus",
+        "focused": True,
+        "inputType": "email",
+        "placeholder": "Email address",
+    }
+
+    r_pass = client.post("/api/input", json={"type": "tap", "x": 200, "y": 200})
+    assert r_pass.status_code == 200
+    assert r_pass.json()["inputFocus"] == {
+        "type": "input_focus",
+        "focused": True,
+        "inputType": "password",
+        "placeholder": "Password",
+    }
+
+    r_btn = client.post("/api/input", json={"type": "tap", "x": 200, "y": 300})
+    assert r_btn.status_code == 200
+    assert r_btn.json()["inputFocus"] == {
+        "type": "input_focus",
+        "focused": False,
+        "inputType": "text",
+        "placeholder": "",
+    }
+
+    # Verify all non-text input types normalize to focused: False
+    for non_text in (
+        "button",
+        "submit",
+        "reset",
+        "checkbox",
+        "radio",
+        "hidden",
+        "range",
+        "file",
+        "image",
+        "color",
+    ):
+        norm = bridge_app.BrowserManager._normalize_focused_input_info(
+            {"focused": True, "inputType": non_text, "placeholder": "Ignored"}
+        )
+        assert norm == {
+            "type": "input_focus",
+            "focused": False,
+            "inputType": "text",
+            "placeholder": "",
+        }
+
+    # Non-tap POST /api/input stays backward-compatible without inputFocus
+    r_key = client.post("/api/input", json={"type": "key", "key": "Enter"})
+    assert r_key.status_code == 200
+    assert "inputFocus" not in r_key.json()
+
+    # 2. Verify WS /api/stream initial input_focus when field is already focused on connect,
+    #    plus input_focus frames right after tap, key, navigate, and launch.
+    page.focused_input = {"focused": True, "inputType": "email", "placeholder": "Amazon email"}
+    with client.websocket_connect("/api/stream?format=jpeg&quality=75&fps=2&preview1bit=0") as ws:
+        initial_evt = _receive_next_input_focus(ws)
+        assert initial_evt == {
+            "type": "input_focus",
+            "focused": True,
+            "inputType": "email",
+            "placeholder": "Amazon email",
+        }
+
+        # Tap password box
+        ws.send_text(json.dumps({"type": "tap", "x": 200, "y": 200}))
+        evt_pass = _receive_next_input_focus(ws)
+        assert evt_pass == {
+            "type": "input_focus",
+            "focused": True,
+            "inputType": "password",
+            "placeholder": "Password",
+        }
+
+        # Tap non-text button -> focused: False
+        ws.send_text(json.dumps({"type": "tap", "x": 200, "y": 300}))
+        evt_btn = _receive_next_input_focus(ws)
+        assert evt_btn == {
+            "type": "input_focus",
+            "focused": False,
+            "inputType": "text",
+            "placeholder": "",
+        }
+
+        # Tap email again, then press key and navigate -> focus updates sent each time
+        ws.send_text(json.dumps({"type": "tap", "x": 200, "y": 100}))
+        evt_email = _receive_next_input_focus(ws)
+        assert evt_email["focused"] is True
+        assert evt_email["inputType"] == "email"
+
+        ws.send_text(json.dumps({"type": "key", "key": "Enter"}))
+        evt_key = _receive_next_input_focus(ws)
+        assert evt_key["type"] == "input_focus"
+        assert evt_key["focused"] is True
+
+        ws.send_text(json.dumps({"type": "navigate", "url": "https://www.gutenberg.org"}))
+        evt_nav = _receive_next_input_focus(ws)
+        assert evt_nav == {
+            "type": "input_focus",
+            "focused": False,
+            "inputType": "text",
+            "placeholder": "",
+        }
+
 
