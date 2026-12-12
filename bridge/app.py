@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import secrets
-import shlex
 import shutil
 import time
 import zlib
@@ -15,6 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.parse import urlparse
 
 from fastapi import (
     Depends,
@@ -41,9 +41,9 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
-logger = logging.getLogger("carrelcast-bridge")
+logger = logging.getLogger("carrelcast")
 
-ADB_TARGET = os.getenv("ADB_TARGET", "redroid-x4pro:5555").strip()
+PROFILE_DIR = Path(os.getenv("PROFILE_DIR", "/data/profile"))
 CACHE_DIR = Path(os.getenv("CACHE_DIR", "/data/cache"))
 REMOTE_READER_TOKEN = (
     os.getenv("CARRELCAST_TOKEN", "").strip()
@@ -53,33 +53,68 @@ DEFAULT_WIDTH = int(os.getenv("DEFAULT_WIDTH", "480"))
 DEFAULT_HEIGHT = int(os.getenv("DEFAULT_HEIGHT", "800"))
 DEFAULT_DPI = int(os.getenv("DEFAULT_DPI", "219"))
 MAX_EPUB_UPLOAD_BYTES = int(os.getenv("MAX_EPUB_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+DEFAULT_USER_AGENT = os.getenv(
+    "BROWSER_USER_AGENT",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+).strip()
+START_URL = os.getenv("START_URL", "").strip()
 
 RenderMode = Literal["text", "dither"]
+TurnMethod = Literal["arrow_right", "volume_down", "tap_right"]
 
-CORE_APPS = [
-    {"id": "kindle", "label": "Kindle", "package": "com.amazon.kindle"},
-    {"id": "kobo", "label": "Kobo", "package": "com.kobobooks.android"},
-    {"id": "libby", "label": "Libby", "package": "com.overdrive.mobile.android.libby"},
-    {"id": "aurora", "label": "Aurora Store", "package": "com.aurora.store"},
+DEFAULT_SITES: list[dict[str, str]] = [
+    {
+        "id": "kindle",
+        "label": "Kindle Cloud Reader",
+        "url": "https://read.amazon.com",
+        "turnMethod": "arrow_right",
+    },
+    {
+        "id": "libby",
+        "label": "Libby",
+        "url": "https://libbyapp.com",
+        "turnMethod": "arrow_right",
+    },
+    {
+        "id": "gutenberg",
+        "label": "Project Gutenberg",
+        "url": "https://www.gutenberg.org",
+        "turnMethod": "tap_right",
+    },
+    {
+        "id": "archive",
+        "label": "Internet Archive",
+        "url": "https://archive.org/details/texts",
+        "turnMethod": "arrow_right",
+    },
 ]
 
-EXTRA_READER_LABELS: dict[str, tuple[str, str]] = {
-    "com.google.android.apps.books": ("playbooks", "Google Play Books"),
-    "com.barnesandnoble.nook": ("nook", "NOOK"),
-    "com.hoopladigital.android": ("hoopla", "Hoopla"),
-    "org.readera": ("readera", "ReadEra"),
-    "com.flyersoft.moonreader": ("moonreader", "Moon+ Reader"),
-    "com.flyersoft.moonreaderp": ("moonreader_pro", "Moon+ Reader Pro"),
-    "com.scribd.app.reader0": ("everand", "Everand"),
-    "com.everand.android": ("everand", "Everand"),
-    "com.audible.application": ("audible", "Audible"),
-    "org.koreader.launcher": ("koreader", "KOReader"),
-    "com.storytel.app": ("storytel", "Storytel"),
-    "org.fdroid.fdroid": ("fdroid", "F-Droid"),
+# Backward-compatibility aliases if an older client sends Android package names.
+LEGACY_PACKAGE_TO_SITE: dict[str, str] = {
+    "com.amazon.kindle": "kindle",
+    "com.overdrive.mobile.android.libby": "libby",
+}
+
+ANDROID_KEYCODE_TO_PLAYWRIGHT: dict[int, str] = {
+    19: "ArrowUp",
+    20: "ArrowDown",
+    21: "ArrowLeft",
+    22: "ArrowRight",
+    24: "ArrowLeft",
+    25: "ArrowRight",
+    61: "Tab",
+    62: "Space",
+    66: "Enter",
+    67: "Backspace",
+    92: "PageUp",
+    93: "PageDown",
+    111: "Escape",
+    112: "Delete",
 }
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
-PACKAGE_RE = re.compile(r"^[A-Za-z0-9._]{2,128}$")
+KEY_NAME_RE = re.compile(r"^[A-Za-z0-9_+.-]{1,32}$")
 SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -99,6 +134,29 @@ _CONTRAST_LUT: list[int] = [
 # Midpoint of [_DARK_CLIP, _WHITE_CLIP] is 152.5 -> raw luminance >= 153 becomes white (255).
 _TEXT_THRESHOLD_LUT: list[int] = [255 if _CONTRAST_LUT[v] >= 128 else 0 for v in range(256)]
 
+_INIT_SCRIPT = """
+(() => {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  } catch (_) {}
+  const applyZoom = async () => {
+    try {
+      if (typeof window.__carrelcastGetZoom === 'function') {
+        const z = await window.__carrelcastGetZoom();
+        if (document.documentElement && z) {
+          document.documentElement.style.zoom = String(z);
+        }
+      }
+    } catch (_) {}
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applyZoom, { once: true });
+  } else {
+    applyZoom();
+  }
+})();
+"""
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -114,7 +172,54 @@ def clamp_float(value: float, low: float, high: float) -> float:
 
 def safe_download_stem(name: str, fallback: str = "book") -> str:
     cleaned = SAFE_FILENAME_RE.sub("_", (name or "").strip()).strip("._-")
-    return (cleaned[:80] or fallback)
+    return cleaned[:80] or fallback
+
+
+def validate_http_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("URL must not be empty")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Only http:// and https:// URLs are supported: {cleaned}")
+    return cleaned
+
+
+def load_sites_config(raw_json: Optional[str] = None) -> list[dict[str, str]]:
+    text = (raw_json if raw_json is not None else os.getenv("SITES_JSON", "")).strip()
+    if not text:
+        return [dict(s) for s in DEFAULT_SITES]
+    try:
+        parsed = json.loads(text)
+        if not isinstance(parsed, list) or not parsed:
+            raise ValueError("SITES_JSON must be a non-empty JSON array")
+        valid: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            site_id = str(item.get("id", "")).strip().lower()
+            label = str(item.get("label", "")).strip()
+            url = validate_http_url(str(item.get("url", "")))
+            turn = str(item.get("turnMethod", "arrow_right")).strip()
+            if turn not in ("arrow_right", "volume_down", "tap_right"):
+                turn = "arrow_right"
+            if not site_id or not label or site_id in seen_ids:
+                continue
+            seen_ids.add(site_id)
+            valid.append(
+                {
+                    "id": site_id,
+                    "label": label,
+                    "url": url,
+                    "turnMethod": turn,
+                }
+            )
+        if valid:
+            return valid
+    except Exception as exc:
+        logger.warning("Invalid SITES_JSON (%s); falling back to default sites", exc)
+    return [dict(s) for s in DEFAULT_SITES]
 
 
 def verify_token_value(candidate: Optional[str]) -> bool:
@@ -214,238 +319,289 @@ def encode_1bit_page(
 
 
 # ---------------------------------------------------------------------------
-# ADB manager
+# Persistent Playwright / Chromium manager
 # ---------------------------------------------------------------------------
 
-class AdbError(RuntimeError):
+class BrowserError(RuntimeError):
     pass
 
 
-class AdbManager:
-    def __init__(self, target: str) -> None:
-        self.target = target
-        self.connected = False
-        self.keyguard_unlocked = False
+class BrowserManager:
+    def __init__(
+        self,
+        profile_dir: Path,
+        *,
+        sites: Optional[list[dict[str, str]]] = None,
+        user_agent: str = DEFAULT_USER_AGENT,
+        start_url: str = START_URL,
+    ) -> None:
+        self.profile_dir = profile_dir
+        self.sites: list[dict[str, str]] = (
+            [dict(s) for s in sites] if sites is not None else load_sites_config()
+        )
+        self.user_agent = user_agent
+        self.start_url = start_url.strip() or (
+            self.sites[0]["url"] if self.sites else "https://read.amazon.com"
+        )
+        self.ready = False
         self.display: dict[str, Any] = {
             "width": DEFAULT_WIDTH,
             "height": DEFAULT_HEIGHT,
             "dpi": DEFAULT_DPI,
             "fontScale": 1.0,
         }
-        self._connect_lock = asyncio.Lock()
-        self._server_started: bool = False
-        self._apps_cache: list[dict[str, Any]] = [
-            {**app, "installed": False} for app in CORE_APPS
-        ]
-        self._apps_cache_ts: float = 0.0
-        self._display_cache_ts: float = 0.0
+        self.current_url: str = ""
+        self.page_title: str = ""
+        self._lifecycle_lock = asyncio.Lock()
+        self._playwright: Any = None
+        self._context: Any = None
+        self._page: Any = None
 
-    async def _run_adb(self, *args: str, timeout: float = 10.0) -> tuple[int, bytes, bytes]:
-        proc = await asyncio.create_subprocess_exec(
-            "adb",
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.communicate()
-            raise AdbError(f"adb timeout after {timeout}s: {' '.join(args[:4])}")
-        return proc.returncode or 0, stdout, stderr
+    @property
+    def effective_zoom(self) -> float:
+        scale = float(self.display.get("fontScale", 1.0))
+        dpi = int(self.display.get("dpi", DEFAULT_DPI))
+        return round(max(0.5, min(3.0, scale * (dpi / float(DEFAULT_DPI)))), 3)
 
-    async def unlock_and_keep_awake(self) -> bool:
-        """Disable Android keyguard, dismiss lockscreen, and keep screen awake."""
-        cmd = (
-            "locksettings set-disabled true; "
-            "wm dismiss-keyguard; "
-            "svc power stayon true; "
-            "settings put system screen_off_timeout 2147483647"
-        )
-        try:
-            rc, out, err = await self._run_adb("-s", self.target, "shell", cmd, timeout=8.0)
-            if rc == 0:
-                self.keyguard_unlocked = True
-                logger.info("Keyguard unlocked and keep-awake applied on %s", self.target)
-                return True
-            logger.warning(
-                "unlock_and_keep_awake returned rc=%d: %s",
-                rc,
-                (err or out).decode("utf-8", errors="ignore").strip(),
-            )
-            return False
-        except AdbError as exc:
-            logger.warning("unlock_and_keep_awake failed: %s", exc)
-            return False
+    def get_sites(self) -> list[dict[str, str]]:
+        return [dict(s) for s in self.sites]
 
-    async def ensure_connected(self, force_reconnect: bool = False) -> bool:
-        async with self._connect_lock:
-            was_connected = self.connected
-            if not self._server_started:
-                try:
-                    await self._run_adb("start-server", timeout=15.0)
-                    self._server_started = True
-                except AdbError as exc:
-                    logger.warning("adb start-server failed: %s", exc)
-            if not force_reconnect:
-                if await self._is_device_online():
-                    self.connected = True
-                    if not was_connected or not self.keyguard_unlocked:
-                        await self.unlock_and_keep_awake()
-                    return True
-            try:
-                await self._run_adb("connect", self.target, timeout=10.0)
-            except AdbError as exc:
-                logger.warning("adb connect failed: %s", exc)
-                self.connected = False
-                self.keyguard_unlocked = False
-                self._server_started = False
-                try:
-                    await self._run_adb("kill-server", timeout=5.0)
-                except AdbError:
-                    pass
-                return False
-            online = await self._is_device_online()
-            self.connected = online
-            if online:
-                await self.unlock_and_keep_awake()
-            else:
-                self.keyguard_unlocked = False
-            return online
-
-    async def _is_device_online(self) -> bool:
-        try:
-            rc, out, _ = await self._run_adb("devices", timeout=4.0)
-        except AdbError:
-            return False
-        if rc != 0:
-            return False
-        for line in out.decode("utf-8", errors="ignore").splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[0] == self.target and parts[1] == "device":
-                return True
-        return False
-
-    async def shell(self, command: str, timeout: float = 10.0) -> str:
-        if not self.connected and not await self.ensure_connected():
-            raise AdbError(f"ADB target {self.target} not connected")
-        rc, out, err = await self._run_adb("-s", self.target, "shell", command, timeout=timeout)
-        if rc != 0:
-            err_text = err.decode("utf-8", errors="ignore").strip()
-            if "not found" in err_text or "offline" in err_text or "closed" in err_text:
-                self.connected = False
-                self.keyguard_unlocked = False
-            raise AdbError(
-                f"adb shell failed (rc={rc}): {err_text or out.decode('utf-8', errors='ignore').strip()}"
-            )
-        return out.decode("utf-8", errors="ignore")
-
-    async def screencap_png(self, timeout: float = 10.0) -> bytes:
-        if not self.connected and not await self.ensure_connected():
-            raise AdbError(f"ADB target {self.target} not connected")
-        rc, out, err = await self._run_adb("-s", self.target, "exec-out", "screencap", "-p", timeout=timeout)
-        if rc != 0 or not out.startswith(PNG_MAGIC):
-            err_text = err.decode("utf-8", errors="ignore").strip()
-            if "not found" in err_text or "offline" in err_text or "closed" in err_text:
-                self.connected = False
-                self.keyguard_unlocked = False
-            raise AdbError(f"screencap failed (rc={rc}, bytes={len(out)}): {err_text}")
-        return out
-
-    async def refresh_display(self, force: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
-        if not force and self.connected and (now - self._display_cache_ts) < 5.0:
-            return dict(self.display)
-        if not await self.ensure_connected():
-            return dict(self.display)
-        try:
-            raw = await self.shell(
-                "wm size; echo __SEP__; wm density; echo __SEP__; settings get system font_scale",
-                timeout=6.0,
-            )
-            parts = raw.split("__SEP__")
-            if len(parts) >= 1:
-                size_block = parts[0]
-                m = re.search(r"Override size:\s*(\d+)x(\d+)", size_block) or re.search(
-                    r"Physical size:\s*(\d+)x(\d+)", size_block
-                )
-                if m:
-                    self.display["width"] = int(m.group(1))
-                    self.display["height"] = int(m.group(2))
-            if len(parts) >= 2:
-                dpi_block = parts[1]
-                m = re.search(r"Override density:\s*(\d+)", dpi_block) or re.search(
-                    r"Physical density:\s*(\d+)", dpi_block
-                )
-                if m:
-                    self.display["dpi"] = int(m.group(1))
-            if len(parts) >= 3:
-                fs_raw = parts[2].strip()
-                if fs_raw and fs_raw.lower() != "null":
-                    try:
-                        self.display["fontScale"] = round(float(fs_raw), 2)
-                    except ValueError:
-                        pass
-                else:
-                    self.display["fontScale"] = 1.0
-            self._display_cache_ts = now
-        except AdbError as exc:
-            logger.warning("refresh_display failed: %s", exc)
-        return dict(self.display)
-
-    async def get_reader_apps(self, force: bool = False) -> list[dict[str, Any]]:
-        now = time.monotonic()
-        if not force and (now - self._apps_cache_ts) < 15.0:
-            return [dict(a) for a in self._apps_cache]
-        if not await self.ensure_connected():
-            return [dict(a) for a in self._apps_cache]
-        try:
-            out = await self.shell("pm list packages; echo __THIRD__; pm list packages -3", timeout=8.0)
-            blocks = out.split("__THIRD__")
-            all_pkgs = {
-                line.strip().removeprefix("package:")
-                for line in blocks[0].splitlines()
-                if line.strip().startswith("package:")
+    def get_apps(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": s["id"],
+                "label": s["label"],
+                "package": s["url"],
+                "url": s["url"],
+                "installed": True,
+                "turnMethod": s["turnMethod"],
             }
-            third_party_pkgs = sorted(
-                {
-                    line.strip().removeprefix("package:")
-                    for line in (blocks[1].splitlines() if len(blocks) > 1 else [])
-                    if line.strip().startswith("package:")
-                }
+            for s in self.sites
+        ]
+
+    def resolve_launch_target(self, target: str) -> str:
+        cleaned = (target or "").strip()
+        if not cleaned:
+            raise ValueError("Launch target must not be empty")
+        lowered = cleaned.lower()
+        mapped_id = LEGACY_PACKAGE_TO_SITE.get(lowered, lowered)
+        for site in self.sites:
+            if site["id"].lower() == mapped_id:
+                return site["url"]
+        if lowered.startswith("http://") or lowered.startswith("https://"):
+            return validate_http_url(cleaned)
+        raise ValueError(f"Unknown reader site or invalid URL: {cleaned}")
+
+    def _cleanup_stale_locks(self) -> None:
+        for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            lock_path = self.profile_dir / name
+            if os.path.lexists(lock_path):
+                try:
+                    os.unlink(lock_path)
+                except OSError as exc:
+                    logger.debug("Could not remove stale %s: %s", lock_path, exc)
+
+    def _on_new_page(self, page: Any) -> None:
+        self._page = page
+        try:
+            asyncio.get_running_loop().create_task(self._configure_new_page(page))
+        except RuntimeError:
+            pass
+
+    async def _configure_new_page(self, page: Any) -> None:
+        try:
+            await page.set_viewport_size(
+                {"width": int(self.display["width"]), "height": int(self.display["height"])}
             )
+            await self._apply_zoom(page)
+            await self.refresh_page_meta()
+        except Exception as exc:
+            logger.debug("Configure new page failed: %s", exc)
 
-            apps: list[dict[str, Any]] = [
-                {**app, "installed": app["package"] in all_pkgs}
-                for app in CORE_APPS
-            ]
-            seen_pkgs = {app["package"] for app in CORE_APPS}
+    async def _ensure_active_page(self) -> Any:
+        if self._context is None:
+            raise BrowserError("Browser context is not initialized")
+        if self._page is not None and not self._page.is_closed():
+            return self._page
+        open_pages = [p for p in self._context.pages if not p.is_closed()]
+        if open_pages:
+            self._page = open_pages[-1]
+        else:
+            self._page = await self._context.new_page()
+            await self._page.set_viewport_size(
+                {"width": int(self.display["width"]), "height": int(self.display["height"])}
+            )
+        return self._page
 
-            for pkg in third_party_pkgs:
-                if pkg in seen_pkgs:
-                    continue
-                seen_pkgs.add(pkg)
-                if pkg in EXTRA_READER_LABELS:
-                    app_id, label = EXTRA_READER_LABELS[pkg]
-                else:
-                    app_id = re.sub(r"[^A-Za-z0-9_]+", "_", pkg).strip("_").lower()
-                    tail = pkg.rsplit(".", 1)[-1]
-                    label = tail.replace("_", " ").replace("-", " ").title() or pkg
-                apps.append(
-                    {
-                        "id": app_id,
-                        "label": label,
-                        "package": pkg,
-                        "installed": True,
-                    }
+    async def _teardown_locked(self) -> None:
+        self.ready = False
+        self._page = None
+        ctx = self._context
+        self._context = None
+        if ctx is not None:
+            try:
+                await ctx.close()
+            except Exception as exc:
+                logger.debug("Error closing browser context: %s", exc)
+        pw = self._playwright
+        self._playwright = None
+        if pw is not None:
+            try:
+                await pw.stop()
+            except Exception as exc:
+                logger.debug("Error stopping playwright: %s", exc)
+
+    async def ensure_ready(self, force_restart: bool = False) -> bool:
+        async with self._lifecycle_lock:
+            if not force_restart and self.ready and self._context is not None:
+                try:
+                    await self._ensure_active_page()
+                    return True
+                except Exception as exc:
+                    logger.warning("Browser context became unhealthy (%s); restarting", exc)
+
+            await self._teardown_locked()
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError as exc:
+                logger.error("Playwright is not installed: %s", exc)
+                return False
+
+            try:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                self._cleanup_stale_locks()
+                self._playwright = await async_playwright().start()
+                self._context = await self._playwright.chromium.launch_persistent_context(
+                    user_data_dir=str(self.profile_dir),
+                    headless=True,
+                    viewport={
+                        "width": int(self.display["width"]),
+                        "height": int(self.display["height"]),
+                    },
+                    device_scale_factor=1,
+                    user_agent=self.user_agent,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                    ],
+                    ignore_default_args=["--enable-automation"],
                 )
+                await self._context.expose_function(
+                    "__carrelcastGetZoom",
+                    lambda: self.effective_zoom,
+                )
+                await self._context.add_init_script(_INIT_SCRIPT)
+                self._context.on("page", self._on_new_page)
 
-            self._apps_cache = apps
-            self._apps_cache_ts = now
-        except AdbError as exc:
-            logger.warning("get_reader_apps failed: %s", exc)
-        return [dict(a) for a in self._apps_cache]
+                if self._context.pages:
+                    self._page = self._context.pages[0]
+                else:
+                    self._page = await self._context.new_page()
+
+                await self._page.set_viewport_size(
+                    {"width": int(self.display["width"]), "height": int(self.display["height"])}
+                )
+                self.ready = True
+
+                cur_url = (self._page.url or "").strip()
+                if not cur_url or cur_url == "about:blank":
+                    try:
+                        await self._page.goto(
+                            self.start_url,
+                            wait_until="domcontentloaded",
+                            timeout=30000,
+                        )
+                    except Exception as nav_exc:
+                        logger.warning(
+                            "Initial navigation to %s did not finish cleanly: %s",
+                            self.start_url,
+                            nav_exc,
+                        )
+                await self._apply_zoom(self._page)
+                await self.refresh_page_meta()
+                logger.info(
+                    "Persistent Chromium ready (profile=%s, viewport=%dx%d, url=%s)",
+                    self.profile_dir,
+                    self.display["width"],
+                    self.display["height"],
+                    self.current_url or "about:blank",
+                )
+                return True
+            except Exception as exc:
+                logger.exception("Failed launching persistent Chromium: %s", exc)
+                await self._teardown_locked()
+                return False
+
+    async def close(self) -> None:
+        async with self._lifecycle_lock:
+            await self._teardown_locked()
+
+    async def _require_page(self) -> Any:
+        if not self.ready or self._context is None:
+            if not await self.ensure_ready():
+                raise BrowserError("Chromium browser is not ready")
+        try:
+            return await self._ensure_active_page()
+        except Exception as exc:
+            self.ready = False
+            raise BrowserError(f"Browser page unavailable: {exc}") from exc
+
+    async def _apply_zoom(self, page: Any) -> None:
+        zoom = self.effective_zoom
+        try:
+            await page.evaluate(
+                "(z) => { if (document.documentElement) document.documentElement.style.zoom = String(z); }",
+                zoom,
+            )
+        except Exception as exc:
+            logger.debug("Zoom evaluation skipped: %s", exc)
+
+    async def refresh_page_meta(self) -> tuple[str, str]:
+        if not self.ready or self._page is None:
+            return self.current_url, self.page_title
+        try:
+            page = await self._ensure_active_page()
+            self.current_url = page.url or ""
+            try:
+                self.page_title = await asyncio.wait_for(page.title(), timeout=2.0)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return self.current_url, self.page_title
+
+    def cached_url(self) -> str:
+        if self._page is not None:
+            try:
+                if not self._page.is_closed() and self._page.url:
+                    self.current_url = self._page.url
+            except Exception:
+                pass
+        return self.current_url
+
+    async def screenshot_png(self, timeout: float = 10.0) -> bytes:
+        page = await self._require_page()
+        try:
+            data = await page.screenshot(type="png", timeout=int(timeout * 1000))
+        except Exception as exc:
+            raise BrowserError(f"Browser PNG screenshot failed: {exc}") from exc
+        if not data or not data.startswith(PNG_MAGIC):
+            raise BrowserError("Browser screenshot returned invalid PNG data")
+        return data
+
+    async def screenshot_jpeg(self, quality: int = 75, timeout: float = 10.0) -> bytes:
+        page = await self._require_page()
+        q = clamp_int(quality, 20, 95)
+        try:
+            data = await page.screenshot(type="jpeg", quality=q, timeout=int(timeout * 1000))
+        except Exception as exc:
+            raise BrowserError(f"Browser JPEG screenshot failed: {exc}") from exc
+        if not data:
+            raise BrowserError("Browser screenshot returned empty JPEG data")
+        return data
 
     async def set_text_size(
         self,
@@ -453,83 +609,239 @@ class AdbManager:
         dpi: Optional[int] = None,
         action: Optional[str] = None,
     ) -> dict[str, Any]:
-        current = await self.refresh_display(force=True)
-        target_scale: Optional[float] = None
-        target_dpi: Optional[int] = None
+        target_scale: float = float(self.display["fontScale"])
+        target_dpi: int = int(self.display["dpi"])
 
         if action == "larger":
-            target_scale = clamp_float(current["fontScale"] + 0.15, 0.7, 2.0)
+            target_scale = clamp_float(target_scale + 0.15, 0.70, 2.00)
         elif action == "smaller":
-            target_scale = clamp_float(current["fontScale"] - 0.15, 0.7, 2.0)
+            target_scale = clamp_float(target_scale - 0.15, 0.70, 2.00)
         elif action == "reset":
             target_scale = 1.0
             target_dpi = DEFAULT_DPI
 
         if font_scale is not None:
-            target_scale = clamp_float(font_scale, 0.7, 2.0)
+            target_scale = clamp_float(font_scale, 0.70, 2.00)
         if dpi is not None:
             target_dpi = clamp_int(dpi, 120, 480)
 
-        cmds: list[str] = []
-        if target_scale is not None:
-            cmds.append(f"settings put system font_scale {target_scale:.2f}")
-        if target_dpi is not None:
-            cmds.append(f"wm density {target_dpi}")
+        self.display["fontScale"] = target_scale
+        self.display["dpi"] = target_dpi
 
-        if cmds:
-            await self.shell(" && ".join(cmds), timeout=8.0)
-
-        return await self.refresh_display(force=True)
+        page = await self._require_page()
+        await self._apply_zoom(page)
+        return dict(self.display)
 
     async def set_display_profile(self, width: int, height: int, dpi: int) -> dict[str, Any]:
         w = clamp_int(width, 240, 2560)
         h = clamp_int(height, 240, 2560)
         d = clamp_int(dpi, 120, 640)
-        await self.shell(f"wm size {w}x{h} && wm density {d}", timeout=8.0)
-        return await self.refresh_display(force=True)
+        self.display["width"] = w
+        self.display["height"] = h
+        self.display["dpi"] = d
+
+        page = await self._require_page()
+        try:
+            await page.set_viewport_size({"width": w, "height": h})
+        except Exception as exc:
+            raise BrowserError(f"Viewport resize failed: {exc}") from exc
+        await self._apply_zoom(page)
+        return dict(self.display)
+
+    async def navigate(self, url: str) -> None:
+        target = validate_http_url(url)
+        page = await self._require_page()
+        try:
+            await page.goto(target, wait_until="domcontentloaded", timeout=30000)
+        except Exception as exc:
+            raise BrowserError(f"Navigation to {target} failed: {exc}") from exc
+        await self._apply_zoom(page)
+        await self.refresh_page_meta()
+
+    async def reload(self) -> None:
+        page = await self._require_page()
+        try:
+            await page.reload(wait_until="domcontentloaded", timeout=20000)
+        except Exception as exc:
+            raise BrowserError(f"Page reload failed: {exc}") from exc
+        await self._apply_zoom(page)
+        await self.refresh_page_meta()
+
+    async def go_back(self) -> None:
+        page = await self._require_page()
+        try:
+            resp = await page.go_back(wait_until="domcontentloaded", timeout=15000)
+            if resp is None and self._context is not None:
+                open_pages = [p for p in self._context.pages if not p.is_closed()]
+                if len(open_pages) > 1:
+                    await page.close()
+                    remaining = [p for p in self._context.pages if not p.is_closed()]
+                    if remaining:
+                        self._page = remaining[-1]
+                        page = self._page
+        except Exception as exc:
+            logger.debug("go_back returned cleanly after warning: %s", exc)
+        await self._apply_zoom(page)
+        await self.refresh_page_meta()
+
+    async def go_forward(self) -> None:
+        page = await self._require_page()
+        try:
+            await page.go_forward(wait_until="domcontentloaded", timeout=15000)
+        except Exception as exc:
+            logger.debug("go_forward returned cleanly after warning: %s", exc)
+        await self._apply_zoom(page)
+        await self.refresh_page_meta()
+
+    async def _is_editable_focused(self, page: Any) -> bool:
+        try:
+            return bool(
+                await page.evaluate(
+                    "() => { const el = document.activeElement; if (!el) return false; "
+                    "const tag = (el.tagName || '').toLowerCase(); "
+                    "return tag === 'input' || tag === 'textarea' || !!el.isContentEditable; }"
+                )
+            )
+        except Exception:
+            return False
 
     async def send_input(self, payload: dict[str, Any]) -> None:
         input_type = payload.get("type")
         if input_type == "tap":
             x = int(payload["x"])
             y = int(payload["y"])
-            await self.shell(f"input tap {x} {y}", timeout=6.0)
-        elif input_type == "swipe":
+            page = await self._require_page()
+            try:
+                await page.mouse.click(x, y)
+            except Exception as exc:
+                raise BrowserError(f"Mouse click failed: {exc}") from exc
+            await self.refresh_page_meta()
+            return
+
+        if input_type == "swipe":
             x1 = int(payload["x1"])
             y1 = int(payload["y1"])
             x2 = int(payload["x2"])
             y2 = int(payload["y2"])
             dur = clamp_int(int(payload.get("durationMs", 250)), 10, 5000)
-            await self.shell(f"input swipe {x1} {y1} {x2} {y2} {dur}", timeout=8.0)
-        elif input_type == "key":
-            keycode = clamp_int(int(payload["keycode"]), 0, 1000)
-            await self.shell(f"input keyevent {keycode}", timeout=6.0)
-        elif input_type == "text":
+            dx = x2 - x1
+            dy = y2 - y1
+            page = await self._require_page()
+            try:
+                if abs(dy) >= abs(dx) and abs(dy) > 10:
+                    # Vertical swipe -> smooth mouse wheel scroll (finger up = scroll down).
+                    await page.mouse.move(x1, y1)
+                    steps = clamp_int(dur // 40, 3, 12)
+                    step_dy = -float(dy) / steps
+                    for _ in range(steps):
+                        await page.mouse.wheel(0, step_dy)
+                        await asyncio.sleep(0.015)
+                elif abs(dx) >= 60 and abs(dx) > abs(dy) and not await self._is_editable_focused(page):
+                    # Horizontal reader page swipe -> clean keyboard page turn.
+                    await page.keyboard.press("ArrowRight" if dx < 0 else "ArrowLeft")
+                else:
+                    steps = clamp_int(dur // 20, 4, 25)
+                    await page.mouse.move(x1, y1)
+                    await page.mouse.down()
+                    await page.mouse.move(x2, y2, steps=steps)
+                    await page.mouse.up()
+            except Exception as exc:
+                raise BrowserError(f"Swipe input failed: {exc}") from exc
+            await self.refresh_page_meta()
+            return
+
+        if input_type == "key":
+            raw_key = payload.get("key")
+            raw_code = payload.get("keycode")
+            if raw_key is not None and str(raw_key).strip():
+                key_name = str(raw_key).strip()
+                if not KEY_NAME_RE.fullmatch(key_name):
+                    raise ValueError(f"Invalid key name: {key_name}")
+                page = await self._require_page()
+                try:
+                    await page.keyboard.press(key_name)
+                except Exception as exc:
+                    raise BrowserError(f"Key press failed: {exc}") from exc
+                await self.refresh_page_meta()
+                return
+
+            if raw_code is None:
+                raise ValueError("Missing keycode or key")
+
+            if isinstance(raw_code, str) and not raw_code.strip().isdigit():
+                key_name = raw_code.strip()
+                if not KEY_NAME_RE.fullmatch(key_name):
+                    raise ValueError(f"Invalid key name: {key_name}")
+                page = await self._require_page()
+                try:
+                    await page.keyboard.press(key_name)
+                except Exception as exc:
+                    raise BrowserError(f"Key press failed: {exc}") from exc
+                await self.refresh_page_meta()
+                return
+
+            keycode = clamp_int(int(raw_code), 0, 1000)
+            if keycode == 4:
+                await self.go_back()
+                return
+            if keycode == 3:
+                default_url = self.sites[0]["url"] if self.sites else self.start_url
+                if self.cached_url().rstrip("/") == default_url.rstrip("/"):
+                    await self.reload()
+                else:
+                    await self.navigate(default_url)
+                return
+            if keycode == 135:
+                await self.reload()
+                return
+            mapped = ANDROID_KEYCODE_TO_PLAYWRIGHT.get(keycode)
+            if mapped is None:
+                raise ValueError(f"Unsupported keycode: {keycode}")
+            page = await self._require_page()
+            try:
+                await page.keyboard.press(mapped)
+            except Exception as exc:
+                raise BrowserError(f"Key press failed: {exc}") from exc
+            await self.refresh_page_meta()
+            return
+
+        if input_type == "text":
             text = str(payload.get("text", ""))
             if not text:
                 return
-            android_text = text.replace(" ", "%s")
-            await self.shell(f"input text {shlex.quote(android_text)}", timeout=8.0)
-        elif input_type == "launch":
-            package = str(payload.get("package", "")).strip()
-            if not PACKAGE_RE.fullmatch(package):
-                raise ValueError(f"Invalid Android package name: {package}")
-            resolved = await self.shell(f"pm resolve-activity --brief {package}", timeout=10.0)
-            component = ""
-            for line in reversed(resolved.splitlines()):
-                cand = line.strip()
-                if "/" in cand and not cand.startswith("priority="):
-                    component = cand
-                    break
-            if component:
-                await self.shell(f"am start -n {shlex.quote(component)}", timeout=20.0)
-            else:
-                await self.shell(
-                    f"monkey -p {package} -c android.intent.category.LAUNCHER 1",
-                    timeout=25.0,
-                )
-        else:
-            raise ValueError(f"Unsupported input type: {input_type}")
+            page = await self._require_page()
+            try:
+                await page.keyboard.type(text, delay=10)
+            except Exception as exc:
+                raise BrowserError(f"Text typing failed: {exc}") from exc
+            return
+
+        if input_type == "launch":
+            target = str(
+                payload.get("package") or payload.get("url") or payload.get("site") or ""
+            ).strip()
+            url = self.resolve_launch_target(target)
+            await self.navigate(url)
+            return
+
+        if input_type == "navigate":
+            url = str(payload.get("url", "")).strip()
+            await self.navigate(url)
+            return
+
+        if input_type == "reload":
+            await self.reload()
+            return
+
+        if input_type == "back":
+            await self.go_back()
+            return
+
+        if input_type == "forward":
+            await self.go_forward()
+            return
+
+        raise ValueError(f"Unsupported input type: {input_type}")
 
 
 # ---------------------------------------------------------------------------
@@ -537,8 +849,8 @@ class AdbManager:
 # ---------------------------------------------------------------------------
 
 class CaptureManager:
-    def __init__(self, adb: AdbManager, cache_dir: Path) -> None:
-        self.adb = adb
+    def __init__(self, browser: BrowserManager, cache_dir: Path) -> None:
+        self.browser = browser
         self.cache_dir = cache_dir
         self.ws_clients: int = 0
         self.active_job_id: Optional[str] = None
@@ -721,7 +1033,7 @@ class CaptureManager:
         title: Optional[str],
         pace_ms: int,
         max_pages: int,
-        turn_method: Literal["volume_down", "tap_right"],
+        turn_method: TurnMethod,
         *,
         author: Optional[str] = None,
         render_mode: RenderMode = "text",
@@ -748,11 +1060,11 @@ class CaptureManager:
                     detail=f"Capture job already active: {self.active_job_id}",
                 )
 
-            if not await self.adb.ensure_connected():
-                raise HTTPException(status_code=503, detail="ADB device is not connected")
+            if not await self.browser.ensure_ready():
+                raise HTTPException(status_code=503, detail="Chromium browser is not ready")
 
-            display = await self.adb.refresh_display(force=True)
-            png_bytes = await self.adb.screencap_png()
+            display = dict(self.browser.display)
+            png_bytes = await self.browser.screenshot_png()
 
             now = utc_now_iso()
             ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -934,8 +1246,8 @@ class CaptureManager:
                         "download book.bce or start a new capture job"
                     ),
                 )
-            if not await self.adb.ensure_connected():
-                raise HTTPException(status_code=503, detail="ADB device is not connected")
+            if not await self.browser.ensure_ready():
+                raise HTTPException(status_code=503, detail="Chromium browser is not ready")
 
             manifest["status"] = "capturing"
             manifest["updatedAt"] = utc_now_iso()
@@ -1051,15 +1363,15 @@ class CaptureManager:
             return False
 
     async def _turn_page(self, manifest: dict[str, Any]) -> None:
-        method = manifest.get("turnMethod", "tap_right")
-        if method == "volume_down":
-            await self.adb.send_input({"type": "key", "keycode": 25})
+        method = manifest.get("turnMethod", "arrow_right")
+        if method in ("arrow_right", "volume_down"):
+            await self.browser.send_input({"type": "key", "keycode": 25})
         else:
             width = int(manifest.get("width", DEFAULT_WIDTH))
             height = int(manifest.get("height", DEFAULT_HEIGHT))
-            tap_x = max(1, int(width * 0.88))
+            tap_x = max(1, int(width * 0.92))
             tap_y = max(1, int(height * 0.50))
-            await self.adb.send_input({"type": "tap", "x": tap_x, "y": tap_y})
+            await self.browser.send_input({"type": "tap", "x": tap_x, "y": tap_y})
 
     async def _capture_worker(self, job_id: str) -> None:
         logger.info("Capture worker started for job %s", job_id)
@@ -1102,7 +1414,7 @@ class CaptureManager:
                     final_status = "paused"
                     break
 
-                png_bytes = await self.adb.screencap_png()
+                png_bytes = await self.browser.screenshot_png()
 
                 if encrypted:
                     session = self._bce_sessions.get(job_id)
@@ -1225,7 +1537,17 @@ class CaptureManager:
 # ---------------------------------------------------------------------------
 
 class InputRequest(BaseModel):
-    type: Literal["tap", "swipe", "key", "text", "launch"]
+    type: Literal[
+        "tap",
+        "swipe",
+        "key",
+        "text",
+        "launch",
+        "navigate",
+        "reload",
+        "back",
+        "forward",
+    ]
     x: Optional[int] = None
     y: Optional[int] = None
     x1: Optional[int] = None
@@ -1233,9 +1555,11 @@ class InputRequest(BaseModel):
     x2: Optional[int] = None
     y2: Optional[int] = None
     durationMs: int = 250
-    keycode: Optional[int] = None
+    keycode: Optional[int | str] = None
+    key: Optional[str] = None
     text: Optional[str] = None
     package: Optional[str] = None
+    url: Optional[str] = None
 
 
 class TextSizeRequest(BaseModel):
@@ -1255,7 +1579,7 @@ class CaptureStartRequest(BaseModel):
     author: Optional[str] = None
     paceMs: int = Field(default=1500, ge=400, le=60000)
     maxPages: int = Field(default=0, ge=0, le=10000)
-    turnMethod: Literal["volume_down", "tap_right"] = "tap_right"
+    turnMethod: TurnMethod = "arrow_right"
     renderMode: RenderMode = "text"
     recipientPubKey: Optional[str] = None
 
@@ -1264,79 +1588,83 @@ class CaptureStartRequest(BaseModel):
 # FastAPI application
 # ---------------------------------------------------------------------------
 
-adb_manager = AdbManager(ADB_TARGET)
-capture_manager = CaptureManager(adb_manager, CACHE_DIR)
-_reconnect_task: Optional[asyncio.Task[None]] = None
+browser_manager = BrowserManager(PROFILE_DIR)
+capture_manager = CaptureManager(browser_manager, CACHE_DIR)
+_startup_task: Optional[asyncio.Task[None]] = None
 
 
-async def _adb_keepalive_loop() -> None:
+async def _browser_startup_loop() -> None:
     while True:
         try:
-            connected = await adb_manager.ensure_connected()
-            if connected:
-                await adb_manager.refresh_display()
+            if not browser_manager.ready:
+                await browser_manager.ensure_ready()
         except Exception as exc:
-            logger.debug("ADB keepalive error: %s", exc)
-        await asyncio.sleep(10.0 if adb_manager.connected else 3.0)
+            logger.debug("Browser startup loop error: %s", exc)
+        await asyncio.sleep(15.0 if browser_manager.ready else 3.0)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _reconnect_task
+    global _startup_task
     capture_manager.ensure_cache_dir()
     capture_manager.normalize_stale_jobs()
-    _reconnect_task = asyncio.create_task(_adb_keepalive_loop())
+    _startup_task = asyncio.create_task(_browser_startup_loop())
     logger.info(
-        "carrelcast-bridge started (target=%s, cache=%s, auth=%s)",
-        ADB_TARGET,
+        "carrelcast started (backend=chromium, profile=%s, cache=%s, auth=%s)",
+        PROFILE_DIR,
         CACHE_DIR,
         "enabled" if REMOTE_READER_TOKEN else "disabled",
     )
     try:
         yield
     finally:
-        if _reconnect_task is not None:
-            _reconnect_task.cancel()
+        if _startup_task is not None:
+            _startup_task.cancel()
             try:
-                await _reconnect_task
+                await _startup_task
             except asyncio.CancelledError:
                 pass
         await capture_manager.stop_active()
+        await browser_manager.close()
 
 
-app = FastAPI(title="CarrelCast Bridge", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="CarrelCast", version="3.0.0", lifespan=lifespan)
 
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
+    ready = bool(browser_manager.ready)
     return {
         "ok": True,
         "service": "carrelcast",
-        "adbConnected": adb_manager.connected,
-        "keyguardUnlocked": adb_manager.keyguard_unlocked,
+        "backend": "chromium",
+        "adbConnected": ready,
+        "browserReady": ready,
         "mode": capture_manager.mode,
-        "display": dict(adb_manager.display),
+        "display": dict(browser_manager.display),
+        "currentUrl": browser_manager.cached_url(),
+        "pageTitle": browser_manager.page_title,
         "activeCapture": capture_manager.get_active_capture_summary(),
     }
 
 
 @app.get("/api/status", dependencies=[Depends(require_auth)])
 async def api_status() -> dict[str, Any]:
-    connected = await adb_manager.ensure_connected()
-    display = await adb_manager.refresh_display() if connected else dict(adb_manager.display)
-    apps = (
-        await adb_manager.get_reader_apps()
-        if connected
-        else [{**a, "installed": False} for a in CORE_APPS]
-    )
+    ready = await browser_manager.ensure_ready()
+    current_url, page_title = await browser_manager.refresh_page_meta()
+    sites = browser_manager.get_sites()
     return {
         "ok": True,
         "service": "carrelcast",
-        "adbConnected": connected,
-        "keyguardUnlocked": adb_manager.keyguard_unlocked,
+        "backend": "chromium",
+        "adbConnected": ready,
+        "browserReady": ready,
         "mode": capture_manager.mode,
-        "display": display,
-        "apps": apps,
+        "display": dict(browser_manager.display),
+        "currentUrl": current_url,
+        "pageTitle": page_title,
+        "sites": sites,
+        "apps": browser_manager.get_apps(),
         "activeCapture": capture_manager.get_active_capture_summary(),
         "jobs": capture_manager.list_jobs(),
     }
@@ -1348,8 +1676,8 @@ async def api_frame_png(
     renderMode: RenderMode = Query(default="text"),
 ) -> Response:
     try:
-        png_bytes = await adb_manager.screencap_png()
-    except AdbError as exc:
+        png_bytes = await browser_manager.screenshot_png()
+    except BrowserError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     if preview1bit:
         png_bytes = await asyncio.to_thread(png_to_1bit_png, png_bytes, renderMode)
@@ -1364,23 +1692,28 @@ async def api_frame_png(
 async def api_input(req: InputRequest) -> dict[str, Any]:
     payload = req.model_dump(exclude_none=True)
     try:
-        await adb_manager.send_input(payload)
+        await browser_manager.send_input(payload)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except AdbError as exc:
+    except BrowserError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
-    return {"ok": True, "type": req.type}
+    return {
+        "ok": True,
+        "type": req.type,
+        "currentUrl": browser_manager.cached_url(),
+        "pageTitle": browser_manager.page_title,
+    }
 
 
 @app.post("/api/display/text-size", dependencies=[Depends(require_auth)])
 async def api_display_text_size(req: TextSizeRequest) -> dict[str, Any]:
     try:
-        display = await adb_manager.set_text_size(
+        display = await browser_manager.set_text_size(
             font_scale=req.fontScale,
             dpi=req.dpi,
             action=req.action,
         )
-    except AdbError as exc:
+    except BrowserError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     return {"ok": True, "display": display}
 
@@ -1388,8 +1721,8 @@ async def api_display_text_size(req: TextSizeRequest) -> dict[str, Any]:
 @app.post("/api/display/profile", dependencies=[Depends(require_auth)])
 async def api_display_profile(req: DisplayProfileRequest) -> dict[str, Any]:
     try:
-        display = await adb_manager.set_display_profile(req.width, req.height, req.dpi)
-    except AdbError as exc:
+        display = await browser_manager.set_display_profile(req.width, req.height, req.dpi)
+    except BrowserError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     return {"ok": True, "display": display}
 
@@ -1406,7 +1739,7 @@ async def api_capture_start(req: CaptureStartRequest) -> dict[str, Any]:
             render_mode=req.renderMode,
             recipient_pub_key_hex=req.recipientPubKey,
         )
-    except AdbError as exc:
+    except BrowserError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
 
@@ -1558,19 +1891,20 @@ async def ws_stream(
         while True:
             t0 = time.monotonic()
             try:
-                png_bytes = await adb_manager.screencap_png(timeout=6.0)
                 if stream_opts["preview1bit"]:
+                    png_bytes = await browser_manager.screenshot_png(timeout=6.0)
                     payload = await asyncio.to_thread(
                         png_to_1bit_png, png_bytes, stream_opts["renderMode"]
                     )
                 elif stream_opts["format"] == "png":
-                    payload = png_bytes
+                    payload = await browser_manager.screenshot_png(timeout=6.0)
                 else:
-                    payload = await asyncio.to_thread(
-                        png_to_jpeg, png_bytes, int(stream_opts["quality"])
+                    payload = await browser_manager.screenshot_jpeg(
+                        quality=int(stream_opts["quality"]),
+                        timeout=6.0,
                     )
                 await websocket.send_bytes(payload)
-            except AdbError as exc:
+            except BrowserError as exc:
                 await websocket.send_json({"type": "error", "detail": str(exc)})
                 await asyncio.sleep(1.0)
                 continue
@@ -1597,10 +1931,10 @@ async def ws_stream(
                     if "renderMode" in msg and msg["renderMode"] in ("text", "dither"):
                         stream_opts["renderMode"] = msg["renderMode"]
                     continue
-                await adb_manager.send_input(msg)
+                await browser_manager.send_input(msg)
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 await websocket.send_json({"type": "error", "detail": str(exc)})
-            except AdbError as exc:
+            except BrowserError as exc:
                 await websocket.send_json({"type": "error", "detail": str(exc)})
 
     sender_task = asyncio.create_task(frame_sender())

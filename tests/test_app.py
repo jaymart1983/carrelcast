@@ -1,6 +1,8 @@
 import io
+import json
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,53 +28,137 @@ def make_test_png(
     return buf.getvalue()
 
 
-class FakeAdbManager(bridge_app.AdbManager):
+class FakeMouse:
+    def __init__(self, page: "FakePage") -> None:
+        self.page = page
+
+    async def click(self, x: int, y: int) -> None:
+        self.page.events.append(("click", x, y))
+        self.page.advance_frame()
+
+    async def move(self, x: int, y: int, steps: int = 1) -> None:
+        self.page.events.append(("move", x, y, steps))
+
+    async def down(self) -> None:
+        self.page.events.append(("down",))
+
+    async def up(self) -> None:
+        self.page.events.append(("up",))
+
+    async def wheel(self, dx: float, dy: float) -> None:
+        self.page.events.append(("wheel", dx, dy))
+
+
+class FakeKeyboard:
+    def __init__(self, page: "FakePage") -> None:
+        self.page = page
+
+    async def press(self, key: str) -> None:
+        self.page.events.append(("key", key))
+        if key in ("ArrowRight", "ArrowLeft"):
+            self.page.advance_frame()
+
+    async def type(self, text: str, delay: int = 0) -> None:
+        self.page.events.append(("type", text, delay))
+
+
+class FakePage:
     def __init__(self, frames: list[bytes]) -> None:
-        super().__init__("fake-redroid:5555")
         self.frames = list(frames)
         self.frame_idx = 0
-        self.commands: list[str] = []
-        self.inputs: list[dict] = []
-        self.connected = True
-        self.keyguard_unlocked = False
+        self.url = "https://read.amazon.com"
+        self._title = "Kindle Cloud Reader"
+        self.viewport = {"width": 480, "height": 800}
+        self.zoom = "1.0"
+        self.closed = False
+        self.history: list[str] = [self.url]
+        self.history_idx = 0
+        self.events: list[tuple[Any, ...]] = []
+        self.mouse = FakeMouse(self)
+        self.keyboard = FakeKeyboard(self)
 
-    async def _run_adb(self, *args: str, timeout: float = 10.0) -> tuple[int, bytes, bytes]:
-        self.commands.append(" ".join(args))
-        if args[:1] == ("devices",):
-            return 0, b"List of devices attached\nfake-redroid:5555\tdevice\n", b""
-        if args[:1] == ("connect",):
-            return 0, b"connected to fake-redroid:5555\n", b""
-        if "shell" in args:
-            cmd = args[-1]
-            if "wm size" in cmd:
-                return (
-                    0,
-                    b"Physical size: 480x800\n__SEP__\nPhysical density: 219\n__SEP__\n1.0\n",
-                    b"",
-                )
-            if "pm list packages" in cmd:
-                out = (
-                    "package:android\n"
-                    "package:com.aurora.store\n"
-                    "package:com.amazon.kindle\n"
-                    "package:org.readera\n"
-                    "__THIRD__\n"
-                    "package:com.aurora.store\n"
-                    "package:com.amazon.kindle\n"
-                    "package:org.readera\n"
-                ).encode()
-                return 0, out, b""
-            return 0, b"ok\n", b""
-        return 0, b"", b""
+    def advance_frame(self) -> None:
+        self.frame_idx += 1
 
-    async def screencap_png(self, timeout: float = 10.0) -> bytes:
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def title(self) -> str:
+        return self._title
+
+    async def set_viewport_size(self, viewport: dict[str, int]) -> None:
+        self.viewport = dict(viewport)
+        self.events.append(("viewport", viewport["width"], viewport["height"]))
+
+    async def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
+        self.url = url
+        self._title = f"Title: {url}"
+        self.history = self.history[: self.history_idx + 1] + [url]
+        self.history_idx = len(self.history) - 1
+        self.events.append(("goto", url))
+
+    async def reload(self, wait_until: str = "domcontentloaded", timeout: int = 20000) -> None:
+        self.events.append(("reload", self.url))
+
+    async def go_back(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> Any:
+        self.events.append(("back",))
+        if self.history_idx > 0:
+            self.history_idx -= 1
+            self.url = self.history[self.history_idx]
+            self._title = f"Title: {self.url}"
+            return {"ok": True}
+        return None
+
+    async def go_forward(self, wait_until: str = "domcontentloaded", timeout: int = 15000) -> Any:
+        self.events.append(("forward",))
+        if self.history_idx + 1 < len(self.history):
+            self.history_idx += 1
+            self.url = self.history[self.history_idx]
+            self._title = f"Title: {self.url}"
+            return {"ok": True}
+        return None
+
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        if "style.zoom" in script:
+            self.zoom = str(arg)
+            self.events.append(("zoom", self.zoom))
+            return None
+        if "activeElement" in script:
+            return False
+        return None
+
+    async def screenshot(self, type: str = "png", quality: int | None = None, timeout: int = 10000) -> bytes:
         idx = min(self.frame_idx, len(self.frames) - 1)
-        return self.frames[idx]
+        png_bytes = self.frames[idx]
+        if type == "jpeg":
+            return bridge_app.png_to_jpeg(png_bytes, quality=quality or 75)
+        return png_bytes
 
-    async def send_input(self, payload: dict) -> None:
-        self.inputs.append(payload)
-        if payload.get("type") in ("tap", "key"):
-            self.frame_idx += 1
+
+class FakeContext:
+    def __init__(self, page: FakePage) -> None:
+        self.pages = [page]
+
+    async def close(self) -> None:
+        pass
+
+
+class FakeBrowserManager(bridge_app.BrowserManager):
+    def __init__(self, frames: list[bytes], profile_dir: Path) -> None:
+        super().__init__(profile_dir)
+        self.fake_page = FakePage(frames)
+        self.fake_context = FakeContext(self.fake_page)
+
+    async def ensure_ready(self, force_restart: bool = False) -> bool:
+        self._context = self.fake_context
+        self._page = self.fake_page
+        self.ready = True
+        self.current_url = self.fake_page.url
+        self.page_title = await self.fake_page.title()
+        return True
+
+    async def close(self) -> None:
+        self.ready = False
 
 
 @pytest.fixture()
@@ -82,20 +168,18 @@ def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         make_test_png(bg_rgb=(236, 229, 214), text_rect=(100, 200, 340, 320)),
         make_test_png(bg_rgb=(236, 229, 214), text_rect=(100, 200, 340, 320)),
     ]
-    fake_adb = FakeAdbManager(frames)
-    fake_adb.connected = False
-    cap_mgr = bridge_app.CaptureManager(fake_adb, tmp_path / "cache")
+    fake_browser = FakeBrowserManager(frames, tmp_path / "profile")
+    cap_mgr = bridge_app.CaptureManager(fake_browser, tmp_path / "cache")
 
-    monkeypatch.setattr(bridge_app, "adb_manager", fake_adb)
+    monkeypatch.setattr(bridge_app, "browser_manager", fake_browser)
     monkeypatch.setattr(bridge_app, "capture_manager", cap_mgr)
     monkeypatch.setattr(bridge_app, "REMOTE_READER_TOKEN", "")
 
     with TestClient(bridge_app.app) as client:
-        yield client, fake_adb, cap_mgr
+        yield client, fake_browser, cap_mgr
 
 
 def test_white_clip_1bit_conversion_zero_speckles():
-    # Off-white / sepia paper background (luminance ~228 >= 215) must be 100% pure white (0xFF).
     sepia_blank = make_test_png(bg_rgb=(235, 228, 215), text_rect=None)
     raw_text, _, w, h = bridge_app.encode_1bit_raw(sepia_blank, render_mode="text")
     assert (w, h) == (480, 800)
@@ -106,12 +190,10 @@ def test_white_clip_1bit_conversion_zero_speckles():
     assert len(raw_dither) == 48000
     assert raw_dither == b"\xff" * 48000
 
-    # Dark text (luminance 70 <= 90) must map to solid black (0x00).
     dark_page = make_test_png(bg_rgb=(70, 70, 70), text_rect=None)
     raw_dark, _, _, _ = bridge_app.encode_1bit_raw(dark_page, render_mode="text")
     assert raw_dark == b"\x00" * 48000
 
-    # Midtone gray (160) is crisp uniform white in text mode (>=153), but dithered in dither mode.
     mid_page = make_test_png(bg_rgb=(160, 160, 160), text_rect=None)
     raw_mid_text, _, _, _ = bridge_app.encode_1bit_raw(mid_page, render_mode="text")
     raw_mid_dither, _, _, _ = bridge_app.encode_1bit_raw(mid_page, render_mode="dither")
@@ -119,35 +201,135 @@ def test_white_clip_1bit_conversion_zero_speckles():
     assert raw_mid_dither != b"\xff" * 48000 and raw_mid_dither != b"\x00" * 48000
 
 
-def test_status_auto_unlock_and_dynamic_apps(test_client):
-    client, fake_adb, _ = test_client
+def test_health_status_sites_and_backward_compat_apps(test_client):
+    client, _, _ = test_client
+    health = client.get("/health")
+    assert health.status_code == 200
+    hdata = health.json()
+    assert hdata["ok"] is True
+    assert hdata["service"] == "carrelcast"
+    assert hdata["backend"] == "chromium"
+    assert hdata["adbConnected"] is True
+    assert hdata["browserReady"] is True
+    assert hdata["currentUrl"] == "https://read.amazon.com"
+    assert hdata["pageTitle"] == "Kindle Cloud Reader"
+
     resp = client.get("/api/status")
     assert resp.status_code == 200
     data = resp.json()
     assert data["ok"] is True
-    assert data["service"] == "carrelcast"
+    assert data["backend"] == "chromium"
     assert data["adbConnected"] is True
-    assert data["keyguardUnlocked"] is True
-
-    # Confirm all 4 auto-unlock commands were sent via ADB.
-    unlock_cmds = [c for c in fake_adb.commands if "locksettings set-disabled true" in c]
-    assert unlock_cmds, "Expected auto-unlock keyguard command on connect"
-    assert "wm dismiss-keyguard" in unlock_cmds[0]
-    assert "svc power stayon true" in unlock_cmds[0]
-    assert "settings put system screen_off_timeout 2147483647" in unlock_cmds[0]
-
-    # Confirm core apps + dynamic third-party app (ReadEra) are reported.
-    by_pkg = {a["package"]: a for a in data["apps"]}
-    assert by_pkg["com.amazon.kindle"]["installed"] is True
-    assert by_pkg["com.kobobooks.android"]["installed"] is False
-    assert by_pkg["com.overdrive.mobile.android.libby"]["installed"] is False
-    assert by_pkg["com.aurora.store"]["installed"] is True
-    assert by_pkg["org.readera"]["installed"] is True
-    assert by_pkg["org.readera"]["label"] == "ReadEra"
+    assert data["browserReady"] is True
+    assert [s["id"] for s in data["sites"]] == ["kindle", "libby", "gutenberg", "archive"]
+    assert len(data["apps"]) == len(data["sites"])
+    by_id = {a["id"]: a for a in data["apps"]}
+    assert by_id["kindle"]["package"] == "https://read.amazon.com"
+    assert by_id["kindle"]["url"] == "https://read.amazon.com"
+    assert by_id["kindle"]["installed"] is True
+    assert by_id["kindle"]["turnMethod"] == "arrow_right"
+    assert by_id["gutenberg"]["turnMethod"] == "tap_right"
 
 
-def test_frame_preview1bit_modes(test_client):
-    client, _, _ = test_client
+def test_navigation_and_input_controls(test_client):
+    client, fake_browser, _ = test_client
+    page = fake_browser.fake_page
+
+    # Launch by site ID
+    r = client.post("/api/input", json={"type": "launch", "package": "libby"})
+    assert r.status_code == 200
+    assert r.json()["currentUrl"] == "https://libbyapp.com"
+
+    # Launch by legacy Android package name alias
+    r = client.post("/api/input", json={"type": "launch", "package": "com.amazon.kindle"})
+    assert r.status_code == 200
+    assert r.json()["currentUrl"] == "https://read.amazon.com"
+
+    # Launch by direct URL and navigate
+    r = client.post("/api/input", json={"type": "navigate", "url": "https://www.gutenberg.org"})
+    assert r.status_code == 200
+    assert r.json()["currentUrl"] == "https://www.gutenberg.org"
+
+    # Reject non-http schemes
+    assert client.post("/api/input", json={"type": "navigate", "url": "file:///etc/passwd"}).status_code == 400
+    assert client.post("/api/input", json={"type": "launch", "package": "javascript:alert(1)"}).status_code == 400
+
+    # Back / Forward / Reload
+    assert client.post("/api/input", json={"type": "back"}).json()["currentUrl"] == "https://read.amazon.com"
+    assert client.post("/api/input", json={"type": "forward"}).json()["currentUrl"] == "https://www.gutenberg.org"
+    assert client.post("/api/input", json={"type": "reload"}).status_code == 200
+
+    # Android keycode mappings + string key names
+    assert client.post("/api/input", json={"type": "key", "keycode": 25}).status_code == 200
+    assert client.post("/api/input", json={"type": "key", "keycode": 24}).status_code == 200
+    assert client.post("/api/input", json={"type": "key", "keycode": 66}).status_code == 200
+    assert client.post("/api/input", json={"type": "key", "keycode": 67}).status_code == 200
+    assert client.post("/api/input", json={"type": "key", "keycode": 4}).status_code == 200
+    assert client.post("/api/input", json={"type": "key", "keycode": 3}).status_code == 200
+    assert client.post("/api/input", json={"type": "key", "key": "PageDown"}).status_code == 200
+
+    assert ("key", "ArrowRight") in page.events
+    assert ("key", "ArrowLeft") in page.events
+    assert ("key", "Enter") in page.events
+    assert ("key", "Backspace") in page.events
+    assert ("key", "PageDown") in page.events
+
+    # Text input with special characters
+    assert client.post("/api/input", json={"type": "text", "text": "user@example.com!"}).status_code == 200
+    assert ("type", "user@example.com!", 10) in page.events
+
+    # Vertical swipe -> mouse wheel scroll
+    page.events.clear()
+    assert (
+        client.post(
+            "/api/input",
+            json={"type": "swipe", "x1": 240, "y1": 600, "x2": 240, "y2": 200, "durationMs": 200},
+        ).status_code
+        == 200
+    )
+    wheels = [e for e in page.events if e[0] == "wheel"]
+    assert wheels and sum(e[2] for e in wheels) == pytest.approx(400.0)
+
+    # Horizontal swipe -> ArrowRight page turn
+    page.events.clear()
+    assert (
+        client.post(
+            "/api/input",
+            json={"type": "swipe", "x1": 400, "y1": 400, "x2": 100, "y2": 405, "durationMs": 200},
+        ).status_code
+        == 200
+    )
+    assert ("key", "ArrowRight") in page.events
+
+
+def test_display_text_size_and_profile_resize(test_client):
+    client, fake_browser, _ = test_client
+    page = fake_browser.fake_page
+
+    r = client.post("/api/display/text-size", json={"action": "larger"})
+    assert r.status_code == 200
+    assert r.json()["display"]["fontScale"] == 1.15
+    assert page.zoom == "1.15"
+
+    r = client.post("/api/display/text-size", json={"fontScale": 1.4, "dpi": 219})
+    assert r.status_code == 200
+    assert r.json()["display"]["fontScale"] == 1.4
+    assert page.zoom == "1.4"
+
+    r = client.post("/api/display/text-size", json={"action": "reset"})
+    assert r.status_code == 200
+    assert r.json()["display"]["fontScale"] == 1.0
+    assert r.json()["display"]["dpi"] == 219
+    assert page.zoom == "1.0"
+
+    r = client.post("/api/display/profile", json={"width": 600, "height": 800, "dpi": 219})
+    assert r.status_code == 200
+    assert r.json()["display"]["width"] == 600
+    assert page.viewport == {"width": 600, "height": 800}
+
+
+def test_frame_preview1bit_modes_and_ws_stream(test_client):
+    client, fake_browser, _ = test_client
     for mode in ("text", "dither"):
         r = client.get(f"/api/frame.png?preview1bit=1&renderMode={mode}")
         assert r.status_code == 200
@@ -156,14 +338,26 @@ def test_frame_preview1bit_modes(test_client):
             assert im.mode == "1"
             assert im.size == (480, 800)
 
+    with client.websocket_connect("/api/stream?format=jpeg&quality=75&fps=5&preview1bit=0") as ws:
+        frame_bytes = ws.receive_bytes()
+        assert frame_bytes[:2] == b"\xff\xd8"  # JPEG SOI
+        ws.send_text(json.dumps({"type": "launch", "package": "libby"}))
+        # Confirm command processed cleanly without closing WS
+        frame_bytes_2 = ws.receive_bytes()
+        assert len(frame_bytes_2) > 100
+    assert fake_browser.fake_page.url == "https://libbyapp.com"
+
 
 def test_encrypted_capture_zero_plaintext_and_book_bce_roundtrip(test_client):
-    client, fake_adb, cap_mgr = test_client
+    client, fake_browser, cap_mgr = test_client
     priv, pub = bce.generate_p256_keypair()
 
-    # Pre-compute expected 1-bit pixel buffers for frames 0 and 1.
-    expected_page0, _, _, _ = bridge_app.encode_1bit_raw(fake_adb.frames[0], render_mode="text")
-    expected_page1, _, _, _ = bridge_app.encode_1bit_raw(fake_adb.frames[1], render_mode="text")
+    expected_page0, _, _, _ = bridge_app.encode_1bit_raw(
+        fake_browser.fake_page.frames[0], render_mode="text"
+    )
+    expected_page1, _, _, _ = bridge_app.encode_1bit_raw(
+        fake_browser.fake_page.frames[1], render_mode="text"
+    )
 
     r = client.post(
         "/api/capture/start",
@@ -171,8 +365,8 @@ def test_encrypted_capture_zero_plaintext_and_book_bce_roundtrip(test_client):
             "title": "Encrypted Sample",
             "author": "Jane Doe",
             "paceMs": 400,
-            "maxPages": 2,
-            "turnMethod": "tap_right",
+            "maxPages": 0,  # Let duplicate-frame detection stop cleanly at end of book!
+            "turnMethod": "arrow_right",
             "renderMode": "text",
             "recipientPubKey": pub.hex(),
         },
@@ -185,8 +379,7 @@ def test_encrypted_capture_zero_plaintext_and_book_bce_roundtrip(test_client):
     assert summary["author"] == "Jane Doe"
     assert summary["renderMode"] == "text"
 
-    # Wait briefly for worker to capture page 1 and complete.
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 8.0
     manifest = {}
     while time.monotonic() < deadline:
         manifest = client.get(f"/api/capture/{job_id}/manifest").json()
@@ -199,26 +392,20 @@ def test_encrypted_capture_zero_plaintext_and_book_bce_roundtrip(test_client):
     assert manifest["pagesCaptured"] == 2
     assert manifest["encrypted"] is True
     assert manifest["bceReady"] is True
-    # Confirm no secret key or plaintext hash leaked into manifest.
+
     manifest_text = (cap_mgr.cache_dir / job_id / "manifest.json").read_text()
     assert "bookKey" not in manifest_text
     assert "sha256" not in manifest["pages"][0]
 
-    # Confirm ZERO plaintext PNGs or .z1b files exist anywhere in the job directory.
     job_dir = cap_mgr.cache_dir / job_id
     all_files = [p.relative_to(job_dir).as_posix() for p in job_dir.rglob("*") if p.is_file()]
     assert not any(f.endswith(".png") or f.endswith(".z1b") for f in all_files)
     assert "pages/page_000000.bcechunk" in all_files
     assert "pages/page_000001.bcechunk" in all_files
 
-    # Plaintext page endpoint must reject encrypted jobs.
-    r_plain = client.get(f"/api/capture/{job_id}/pages/0")
-    assert r_plain.status_code == 409
-
-    # Session key should have been wiped from RAM on completion.
+    assert client.get(f"/api/capture/{job_id}/pages/0").status_code == 409
     assert job_id not in cap_mgr._bce_sessions
 
-    # Download assembled book.bce (works with zero keys in RAM!).
     r_bce = client.get(f"/api/capture/{job_id}/book.bce")
     assert r_bce.status_code == 200
     assert r_bce.headers["content-type"] == "application/octet-stream"
@@ -236,9 +423,7 @@ def test_encrypted_capture_zero_plaintext_and_book_bce_roundtrip(test_client):
     assert decrypted.chunks[1] == expected_page1
     assert len(decrypted.chunks[0]) == 48000
 
-    # Clean delete.
-    r_del = client.delete(f"/api/capture/{job_id}")
-    assert r_del.status_code == 200
+    assert client.delete(f"/api/capture/{job_id}").status_code == 200
     assert not job_dir.exists()
 
 
@@ -286,10 +471,29 @@ def test_encrypt_epub_endpoint(test_client):
     assert decrypted.header.original_size == len(fake_epub)
     assert decrypted.epub_bytes == fake_epub
 
-    # Invalid recipientPubKey rejected cleanly with 400.
     r_bad = client.post(
         "/api/bce/encrypt-epub",
         data={"recipientPubKey": "deadbeef", "title": "Bad"},
         files={"file": ("bad.epub", b"PK\x03\x04test", "application/epub+zip")},
     )
     assert r_bad.status_code == 400
+
+
+def test_custom_sites_json_parsing():
+    custom = json.dumps(
+        [
+            {"id": "docs", "label": "My Docs", "url": "https://example.org/read", "turnMethod": "tap_right"},
+            {"id": "bad", "label": "Bad", "url": "file:///etc/passwd"},
+        ]
+    )
+    # Invalid item fails validation and falls back safely
+    fallback = bridge_app.load_sites_config(custom)
+    assert [s["id"] for s in fallback] == ["kindle", "libby", "gutenberg", "archive"]
+
+    valid_json = json.dumps(
+        [{"id": "custom", "label": "Custom Reader", "url": "https://example.org/read", "turnMethod": "tap_right"}]
+    )
+    parsed = bridge_app.load_sites_config(valid_json)
+    assert parsed == [
+        {"id": "custom", "label": "Custom Reader", "url": "https://example.org/read", "turnMethod": "tap_right"}
+    ]
