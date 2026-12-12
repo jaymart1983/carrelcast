@@ -59,6 +59,7 @@ DEFAULT_USER_AGENT = os.getenv(
     "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
 ).strip()
 START_URL = os.getenv("START_URL", "").strip()
+CATALOG_PREPARE_SETTLE_S = float(os.getenv("CATALOG_PREPARE_SETTLE_S", "2.0"))
 
 RenderMode = Literal["text", "dither"]
 TurnMethod = Literal["arrow_right", "volume_down", "tap_right"]
@@ -114,6 +115,7 @@ ANDROID_KEYCODE_TO_PLAYWRIGHT: dict[int, str] = {
 }
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+BOOK_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 KEY_NAME_RE = re.compile(r"^[A-Za-z0-9_+.-]{1,32}$")
 SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -155,6 +157,147 @@ _INIT_SCRIPT = """
     applyZoom();
   }
 })();
+"""
+
+_CATALOG_SCRAPE_JS = """
+() => {
+  const href = window.location.href || '';
+  const host = (window.location.hostname || '').toLowerCase();
+  const path = (window.location.pathname || '').toLowerCase();
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const isHttp = (u) => typeof u === 'string' && /^https?:\\/\\//i.test(u);
+  const absUrl = (u) => {
+    if (!u) return null;
+    try {
+      const resolved = new URL(u, href).href;
+      return isHttp(resolved) ? resolved : null;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  if (host.includes('read.amazon.com')) {
+    if (path.includes('/ap/signin') || path.includes('/signin')) {
+      return { site: 'kindle', url: href, books: [] };
+    }
+    const byAsin = new Map();
+    const asinRe = /^[A-Z0-9]{10}$/;
+    const extractAsin = (el) => {
+      const da = (el.getAttribute && (el.getAttribute('data-asin') || el.getAttribute('asin'))) || '';
+      if (asinRe.test(da.toUpperCase())) return da.toUpperCase();
+      const id = (el.id || '');
+      let m = id.match(/(?:library-item-option-|title-|author-|cover-|book-)([A-Z0-9]{10})/i);
+      if (m) return m[1].toUpperCase();
+      const link = el.getAttribute && el.getAttribute('href');
+      if (link) {
+        m = link.match(/[?&]asin=([A-Z0-9]{10})/i);
+        if (m) return m[1].toUpperCase();
+      }
+      return '';
+    };
+
+    const candidates = document.querySelectorAll(
+      '[data-asin], [id^="library-item-option-"], [id^="title-"], [id^="cover-"], a[href*="asin="]'
+    );
+    for (const el of candidates) {
+      const asin = extractAsin(el);
+      if (!asin || byAsin.has(asin)) continue;
+      const card =
+        el.closest('[data-asin], li[id^="library-item-option-"], [role="listitem"], article, li') || el;
+      const titleEl =
+        document.getElementById(`title-${asin}`) ||
+        card.querySelector('[data-testid*="title"], [class*="title"], h1, h2, h3, h4');
+      const authorEl =
+        document.getElementById(`author-${asin}`) ||
+        card.querySelector('[data-testid*="author"], [class*="author"]');
+      const coverEl =
+        document.getElementById(`cover-${asin}`) ||
+        card.querySelector('img');
+      const img = coverEl && coverEl.tagName === 'IMG' ? coverEl : (coverEl ? coverEl.querySelector('img') : null);
+      const coverUrl = img ? absUrl(img.currentSrc || img.src || img.getAttribute('data-src')) : null;
+      let title = clean(titleEl ? titleEl.textContent : '');
+      if (!title && img && img.alt) title = clean(img.alt);
+      if (!title && card.getAttribute) title = clean(card.getAttribute('aria-label') || '');
+      let author = clean(authorEl ? authorEl.textContent : '');
+      if (!title) {
+        const lines = (card.innerText || '').split(/\\n+/).map(clean).filter(Boolean);
+        if (lines.length) title = lines[0];
+        if (!author && lines.length > 1) author = lines[1];
+      }
+      if (!title) continue;
+      byAsin.set(asin, {
+        id: `kindle:${asin}`,
+        site: 'kindle',
+        title: title.slice(0, 200),
+        author: author.slice(0, 160),
+        coverUrl,
+        openUrl: `https://read.amazon.com/?asin=${asin}`,
+      });
+    }
+
+    if (byAsin.size > 0) {
+      return { site: 'kindle', url: href, books: Array.from(byAsin.values()) };
+    }
+
+    // Fallback: visible book cards without explicit ASIN attributes
+    const fallback = [];
+    const seenTitles = new Set();
+    const tiles = document.querySelectorAll('[role="listitem"], [class*="library-item"], [class*="book_item"]');
+    for (const tile of tiles) {
+      const img = tile.querySelector('img');
+      const titleEl = tile.querySelector('[class*="title"], h2, h3');
+      const authorEl = tile.querySelector('[class*="author"]');
+      const title = clean((titleEl && titleEl.textContent) || (img && img.alt) || '');
+      if (!title || seenTitles.has(title.toLowerCase())) continue;
+      seenTitles.add(title.toLowerCase());
+      const author = clean(authorEl ? authorEl.textContent : '');
+      const coverUrl = img ? absUrl(img.currentSrc || img.src) : null;
+      fallback.push({
+        id: '',
+        site: 'kindle',
+        title: title.slice(0, 200),
+        author: author.slice(0, 160),
+        coverUrl,
+        openUrl: 'https://read.amazon.com/kindle-library',
+      });
+    }
+    return { site: 'kindle', url: href, books: fallback };
+  }
+
+  if (host.includes('libbyapp.com')) {
+    const books = [];
+    const seen = new Set();
+    const tiles = document.querySelectorAll(
+      '.title-tile, [class*="title-tile"], [class*="TitleTile"], [data-test-id*="title"], article, li'
+    );
+    for (const tile of tiles) {
+      const titleEl = tile.querySelector('.title-tile-title, [class*="title-tile-title"], [class*="Title"], h2, h3');
+      const authorEl = tile.querySelector('.title-tile-author, [class*="title-tile-author"], [class*="Author"], [class*="author"]');
+      const img = tile.querySelector('img');
+      const link = tile.querySelector('a[href]');
+      const title = clean((titleEl && titleEl.textContent) || (img && img.alt) || '');
+      if (!title || title.length < 2) continue;
+      if (!img && !titleEl) continue;
+      const author = clean(authorEl ? authorEl.textContent : '');
+      const key = `${title.toLowerCase()}|${author.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const coverUrl = img ? absUrl(img.currentSrc || img.src) : null;
+      const openUrl = (link && absUrl(link.getAttribute('href'))) || 'https://libbyapp.com/shelf';
+      books.push({
+        id: '',
+        site: 'libby',
+        title: title.slice(0, 200),
+        author: author.slice(0, 160),
+        coverUrl,
+        openUrl,
+      });
+    }
+    return { site: 'libby', url: href, books };
+  }
+
+  return { site: null, url: href, books: [] };
+}
 """
 
 
@@ -843,6 +986,93 @@ class BrowserManager:
 
         raise ValueError(f"Unsupported input type: {input_type}")
 
+    def detect_site(self, url: Optional[str] = None) -> Optional[str]:
+        target_url = (url if url is not None else self.cached_url()).strip()
+        if not target_url:
+            return None
+        host = (urlparse(target_url).hostname or "").lower()
+        if not host:
+            return None
+        for site in self.sites:
+            site_host = (urlparse(site["url"]).hostname or "").lower()
+            if site_host and (host == site_host or host.endswith(f".{site_host}")):
+                return site["id"]
+        if "amazon.com" in host:
+            return "kindle"
+        if "libbyapp.com" in host or "overdrive.com" in host:
+            return "libby"
+        return host
+
+    def get_site_turn_method(self, site_id: Optional[str]) -> TurnMethod:
+        if site_id:
+            lowered = site_id.lower()
+            for site in self.sites:
+                if site["id"].lower() == lowered:
+                    tm = site.get("turnMethod", "arrow_right")
+                    if tm in ("arrow_right", "volume_down", "tap_right"):
+                        return tm  # type: ignore[return-value]
+        return "arrow_right"
+
+    async def scrape_catalog_items(self) -> tuple[Optional[str], list[dict[str, Any]]]:
+        """Inspect the currently open DOM for reader library books without disrupting streams."""
+        page = await self._require_page()
+        await self.refresh_page_meta()
+        try:
+            raw = await page.evaluate(_CATALOG_SCRAPE_JS)
+        except Exception as exc:
+            raise BrowserError(f"Catalog DOM inspection failed: {exc}") from exc
+        if not isinstance(raw, dict):
+            return self.detect_site(), []
+        site = raw.get("site") or self.detect_site(str(raw.get("url") or ""))
+        raw_books = raw.get("books") if isinstance(raw.get("books"), list) else []
+        cleaned: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in raw_books:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            author = str(item.get("author") or "").strip()
+            item_site = str(item.get("site") or site or "web").strip().lower() or "web"
+            raw_id = str(item.get("id") or "").strip()
+            if raw_id and BOOK_ID_RE.fullmatch(raw_id):
+                book_id = raw_id
+            else:
+                digest = hashlib.sha1(f"{item_site}|{title.lower()}|{author.lower()}".encode("utf-8")).hexdigest()[:12]
+                book_id = f"{item_site}:{digest}"
+            if book_id in seen_ids:
+                continue
+            seen_ids.add(book_id)
+            cover_url = item.get("coverUrl")
+            if isinstance(cover_url, str) and cover_url.strip():
+                try:
+                    cover_url = validate_http_url(cover_url)
+                except ValueError:
+                    cover_url = None
+            else:
+                cover_url = None
+            open_url = item.get("openUrl")
+            if isinstance(open_url, str) and open_url.strip():
+                try:
+                    open_url = validate_http_url(open_url)
+                except ValueError:
+                    open_url = None
+            else:
+                open_url = None
+            cleaned.append(
+                {
+                    "id": book_id,
+                    "site": item_site,
+                    "title": title,
+                    "author": author,
+                    "coverUrl": cover_url,
+                    "openUrl": open_url,
+                }
+            )
+        return site, cleaned
+
+
 
 # ---------------------------------------------------------------------------
 # Capture Job Manager (supports BCE1 E2E encrypted capture + legacy unencrypted)
@@ -903,7 +1133,7 @@ class CaptureManager:
         encrypted = bool(manifest.get("encrypted", False))
         pages_captured = int(manifest.get("pagesCaptured", len(manifest.get("pages", []))))
         bce_ready = bool(manifest.get("bceReady", encrypted and pages_captured > 0))
-        return {
+        summary: dict[str, Any] = {
             "jobId": manifest["jobId"],
             "title": manifest.get("title", ""),
             "author": manifest.get("author", ""),
@@ -920,6 +1150,9 @@ class CaptureManager:
             "createdAt": manifest.get("createdAt"),
             "updatedAt": manifest.get("updatedAt"),
         }
+        if manifest.get("catalogBookId"):
+            summary["catalogBookId"] = manifest["catalogBookId"]
+        return summary
 
     def normalize_stale_jobs(self) -> None:
         """Mark any jobs left in 'capturing' across a restart as 'paused'."""
@@ -958,10 +1191,10 @@ class CaptureManager:
         except HTTPException:
             return None
 
-    def list_jobs(self) -> list[dict[str, Any]]:
-        jobs: list[dict[str, Any]] = []
+    def list_manifests(self) -> list[dict[str, Any]]:
+        manifests: list[dict[str, Any]] = []
         if not self.cache_dir.is_dir():
-            return jobs
+            return manifests
         for entry in self.cache_dir.iterdir():
             if not entry.is_dir() or not JOB_ID_RE.fullmatch(entry.name):
                 continue
@@ -970,12 +1203,14 @@ class CaptureManager:
                 continue
             try:
                 with mpath.open("r", encoding="utf-8") as fh:
-                    manifest = json.load(fh)
-                jobs.append(self.summarize_manifest(manifest))
+                    manifests.append(json.load(fh))
             except Exception as exc:
                 logger.warning("Skipping corrupt manifest %s: %s", mpath, exc)
-        jobs.sort(key=lambda j: j.get("createdAt") or "", reverse=True)
-        return jobs
+        manifests.sort(key=lambda m: m.get("createdAt") or "", reverse=True)
+        return manifests
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        return [self.summarize_manifest(m) for m in self.list_manifests()]
 
     async def enter_interactive(self) -> None:
         async with self._state_lock:
@@ -1038,6 +1273,9 @@ class CaptureManager:
         author: Optional[str] = None,
         render_mode: RenderMode = "text",
         recipient_pub_key_hex: Optional[str] = None,
+        catalog_book_id: Optional[str] = None,
+        site: Optional[str] = None,
+        open_url: Optional[str] = None,
     ) -> dict[str, Any]:
         pace_ms = max(400, int(pace_ms))
         max_pages = max(0, int(max_pages))
@@ -1072,6 +1310,15 @@ class CaptureManager:
             job_title = (title or "").strip() or f"Capture {ts_slug}"
             job_author = (author or "").strip()
             single_page = max_pages == 1
+            extra_meta: dict[str, Any] = {}
+            if catalog_book_id:
+                extra_meta["catalogBookId"] = catalog_book_id
+            effective_site = site or self.browser.detect_site()
+            if effective_site:
+                extra_meta["site"] = effective_site
+            effective_open_url = open_url or self.browser.cached_url() or None
+            if effective_open_url:
+                extra_meta["openUrl"] = effective_open_url
 
             if recipient_pub_bytes is not None:
                 # Encrypted BCE1 mode: convert + encrypt strictly in RAM; zero plaintext on disk.
@@ -1094,6 +1341,7 @@ class CaptureManager:
                     "jobId": job_id,
                     "title": job_title,
                     "author": job_author,
+                    **extra_meta,
                     "status": "completed" if single_page else "capturing",
                     "complete": single_page,
                     "encrypted": True,
@@ -1154,6 +1402,7 @@ class CaptureManager:
                 "jobId": job_id,
                 "title": job_title,
                 "author": job_author,
+                **extra_meta,
                 "status": "completed" if single_page else "capturing",
                 "complete": single_page,
                 "encrypted": False,
@@ -1533,6 +1782,298 @@ class CaptureManager:
 
 
 # ---------------------------------------------------------------------------
+# Catalog Manager (Store tab book discovery + one-tap prepare/capture)
+# ---------------------------------------------------------------------------
+
+class CatalogManager:
+    def __init__(
+        self,
+        browser: BrowserManager,
+        capture: CaptureManager,
+        cache_dir: Path,
+    ) -> None:
+        self.browser = browser
+        self.capture = capture
+        self.cache_dir = cache_dir
+        self._sync_lock = asyncio.Lock()
+        self._last_opportunistic_ts: float = 0.0
+
+    @property
+    def catalog_path(self) -> Path:
+        return self.cache_dir / "catalog.json"
+
+    def _read_store(self) -> tuple[Optional[str], list[dict[str, Any]]]:
+        path = self.catalog_path
+        if not path.is_file():
+            return None, []
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return None, []
+            last_synced = data.get("lastSyncedAt")
+            books = data.get("books")
+            if not isinstance(books, list):
+                books = []
+            return (str(last_synced) if last_synced else None), [
+                b for b in books if isinstance(b, dict) and b.get("id") and b.get("title")
+            ]
+        except Exception as exc:
+            logger.warning("Failed reading catalog.json: %s", exc)
+            return None, []
+
+    def _write_store(self, last_synced_at: Optional[str], books: list[dict[str, Any]]) -> None:
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        path = self.catalog_path
+        tmp = self.cache_dir / "catalog.json.tmp"
+        payload = {
+            "lastSyncedAt": last_synced_at,
+            "books": books,
+        }
+        with tmp.open("w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _job_rank(manifest: dict[str, Any]) -> tuple[int, int, str]:
+        status = str(manifest.get("status", ""))
+        is_capturing = 1 if status == "capturing" else 0
+        is_complete = 1 if manifest.get("complete") else 0
+        updated = str(manifest.get("updatedAt") or manifest.get("createdAt") or "")
+        return (is_capturing, is_complete, updated)
+
+    @staticmethod
+    def _job_to_catalog_status(manifest: Optional[dict[str, Any]]) -> str:
+        if not manifest:
+            return "available"
+        if manifest.get("status") == "capturing":
+            return "capturing"
+        pages = int(manifest.get("pagesCaptured", len(manifest.get("pages", []))))
+        if pages > 0 and manifest.get("status") != "error":
+            return "ready"
+        return "available"
+
+    def get_catalog(self) -> dict[str, Any]:
+        last_synced_at, persisted_books = self._read_store()
+        manifests = self.capture.list_manifests()
+
+        by_book_id: dict[str, list[dict[str, Any]]] = {}
+        by_title_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for m in manifests:
+            cid = m.get("catalogBookId")
+            if isinstance(cid, str) and cid.strip():
+                by_book_id.setdefault(cid.strip(), []).append(m)
+            tkey = (
+                str(m.get("title") or "").strip().lower(),
+                str(m.get("author") or "").strip().lower(),
+            )
+            if tkey[0]:
+                by_title_key.setdefault(tkey, []).append(m)
+
+        matched_job_ids: set[str] = set()
+        merged_books: list[dict[str, Any]] = []
+
+        for item in persisted_books:
+            book_id = str(item["id"])
+            title = str(item.get("title") or "").strip()
+            author = str(item.get("author") or "").strip()
+            candidates = list(by_book_id.get(book_id, []))
+            if not candidates and title:
+                candidates = [
+                    m
+                    for m in by_title_key.get((title.lower(), author.lower()), [])
+                    if not m.get("catalogBookId")
+                ]
+            best_job: Optional[dict[str, Any]] = None
+            if candidates:
+                best_job = max(candidates, key=self._job_rank)
+                matched_job_ids.add(str(best_job["jobId"]))
+
+            pages_captured = (
+                int(best_job.get("pagesCaptured", len(best_job.get("pages", []))))
+                if best_job
+                else 0
+            )
+            merged_books.append(
+                {
+                    "id": book_id,
+                    "site": str(item.get("site") or "web"),
+                    "title": title,
+                    "author": author,
+                    "coverUrl": item.get("coverUrl") or None,
+                    "openUrl": item.get("openUrl") or None,
+                    "status": self._job_to_catalog_status(best_job),
+                    "jobId": str(best_job["jobId"]) if best_job else None,
+                    "pagesCaptured": pages_captured,
+                    "complete": bool(best_job.get("complete", False)) if best_job else False,
+                    "encrypted": bool(best_job.get("encrypted", False)) if best_job else False,
+                }
+            )
+
+        # Merge any capture jobs not already attached to a scraped catalog entry.
+        seen_catalog_ids = {b["id"] for b in merged_books}
+        for m in manifests:
+            job_id = str(m["jobId"])
+            if job_id in matched_job_ids:
+                continue
+            cid = str(m.get("catalogBookId") or "").strip()
+            entry_id = cid if (cid and cid not in seen_catalog_ids) else f"job:{job_id}"
+            seen_catalog_ids.add(entry_id)
+            pages_captured = int(m.get("pagesCaptured", len(m.get("pages", []))))
+            merged_books.append(
+                {
+                    "id": entry_id,
+                    "site": str(m.get("site") or "capture"),
+                    "title": str(m.get("title") or job_id),
+                    "author": str(m.get("author") or ""),
+                    "coverUrl": None,
+                    "openUrl": m.get("openUrl") or None,
+                    "status": self._job_to_catalog_status(m),
+                    "jobId": job_id,
+                    "pagesCaptured": pages_captured,
+                    "complete": bool(m.get("complete", False)),
+                    "encrypted": bool(m.get("encrypted", False)),
+                }
+            )
+
+        return {
+            "books": merged_books,
+            "lastSyncedAt": last_synced_at,
+            "currentSite": self.browser.detect_site(),
+        }
+
+    def _merge_persisted_books(
+        self,
+        discovered: list[dict[str, Any]],
+        *,
+        update_timestamp_if_empty: bool = True,
+    ) -> None:
+        prev_ts, prev_books = self._read_store()
+        if not discovered and not update_timestamp_if_empty:
+            return
+        by_id: dict[str, dict[str, Any]] = {str(b["id"]): dict(b) for b in prev_books}
+        for item in discovered:
+            book_id = str(item["id"])
+            existing = by_id.get(book_id, {})
+            by_id[book_id] = {
+                "id": book_id,
+                "site": item.get("site") or existing.get("site") or "web",
+                "title": item.get("title") or existing.get("title") or "",
+                "author": item.get("author") or existing.get("author") or "",
+                "coverUrl": item.get("coverUrl") or existing.get("coverUrl") or None,
+                "openUrl": item.get("openUrl") or existing.get("openUrl") or None,
+            }
+        self._write_store(utc_now_iso(), list(by_id.values()))
+
+    async def sync_catalog(self) -> dict[str, Any]:
+        async with self._sync_lock:
+            if not await self.browser.ensure_ready():
+                raise HTTPException(status_code=503, detail="Chromium browser is not ready")
+            _, discovered = await self.browser.scrape_catalog_items()
+            self._merge_persisted_books(discovered, update_timestamp_if_empty=True)
+            return self.get_catalog()
+
+    async def maybe_opportunistic_sync(self) -> None:
+        """Opportunistically refresh catalog.json when visiting authenticated read.amazon.com library."""
+        if not self.browser.ready or self.capture.mode == "capturing":
+            return
+        url = (self.browser.cached_url() or "").strip()
+        if not url:
+            return
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if "read.amazon.com" not in host:
+            return
+        if "/ap/signin" in path or "/signin" in path:
+            return
+        now = time.monotonic()
+        if (now - self._last_opportunistic_ts) < 30.0:
+            return
+        if self._sync_lock.locked():
+            return
+        self._last_opportunistic_ts = now
+        try:
+            async with self._sync_lock:
+                _, discovered = await self.browser.scrape_catalog_items()
+                if discovered:
+                    self._merge_persisted_books(discovered, update_timestamp_if_empty=False)
+        except Exception as exc:
+            logger.debug("Opportunistic catalog sync skipped: %s", exc)
+
+    async def prepare_book(self, book_id: str, req: "CatalogPrepareRequest") -> dict[str, Any]:
+        if not BOOK_ID_RE.fullmatch(book_id):
+            raise HTTPException(status_code=400, detail="Invalid book_id")
+
+        recipient_sha256: Optional[str] = None
+        want_encrypted = False
+        if req.recipientPubKey is not None and req.recipientPubKey.strip():
+            try:
+                pub_bytes = bce.parse_recipient_pubkey_hex(req.recipientPubKey)
+            except bce.BceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            want_encrypted = True
+            recipient_sha256 = hashlib.sha256(pub_bytes).hexdigest()
+
+        catalog = self.get_catalog()
+        target_book = next((b for b in catalog["books"] if b["id"] == book_id), None)
+        if target_book is None:
+            raise HTTPException(status_code=404, detail=f"Catalog book not found: {book_id}")
+
+        target_width = int(req.width if req.width is not None else self.browser.display["width"])
+        target_height = int(req.height if req.height is not None else self.browser.display["height"])
+
+        # Return an already-complete (or actively capturing) matching job immediately.
+        for m in self.capture.list_manifests():
+            same_book = (
+                m.get("catalogBookId") == book_id
+                or (target_book.get("jobId") and m.get("jobId") == target_book["jobId"])
+            )
+            if not same_book:
+                continue
+            if bool(m.get("encrypted", False)) != want_encrypted:
+                continue
+            if int(m.get("width", 0)) != target_width or int(m.get("height", 0)) != target_height:
+                continue
+            if want_encrypted and recipient_sha256:
+                m_sha = (m.get("bce") or {}).get("recipientPubKeySha256")
+                if m_sha and m_sha != recipient_sha256:
+                    continue
+            if m.get("complete") or m.get("status") == "capturing":
+                return self.capture.summarize_manifest(m)
+
+        if not await self.browser.ensure_ready():
+            raise HTTPException(status_code=503, detail="Chromium browser is not ready")
+
+        if req.width is not None or req.height is not None:
+            await self.browser.set_display_profile(
+                target_width,
+                target_height,
+                int(self.browser.display["dpi"]),
+            )
+
+        open_url = target_book.get("openUrl")
+        if open_url:
+            await self.browser.navigate(str(open_url))
+            if CATALOG_PREPARE_SETTLE_S > 0:
+                await asyncio.sleep(CATALOG_PREPARE_SETTLE_S)
+
+        turn_method = self.browser.get_site_turn_method(target_book.get("site"))
+        return await self.capture.start_capture(
+            title=str(target_book.get("title") or book_id),
+            pace_ms=req.paceMs,
+            max_pages=req.maxPages,
+            turn_method=turn_method,
+            author=str(target_book.get("author") or ""),
+            render_mode=req.renderMode,
+            recipient_pub_key_hex=req.recipientPubKey,
+            catalog_book_id=book_id,
+            site=str(target_book.get("site") or ""),
+            open_url=str(open_url) if open_url else None,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Request models
 # ---------------------------------------------------------------------------
 
@@ -1584,12 +2125,22 @@ class CaptureStartRequest(BaseModel):
     recipientPubKey: Optional[str] = None
 
 
+class CatalogPrepareRequest(BaseModel):
+    recipientPubKey: Optional[str] = None
+    paceMs: int = Field(default=1500, ge=400, le=60000)
+    maxPages: int = Field(default=0, ge=0, le=10000)
+    renderMode: RenderMode = "text"
+    width: Optional[int] = Field(default=None, ge=240, le=2560)
+    height: Optional[int] = Field(default=None, ge=240, le=2560)
+
+
 # ---------------------------------------------------------------------------
 # FastAPI application
 # ---------------------------------------------------------------------------
 
 browser_manager = BrowserManager(PROFILE_DIR)
 capture_manager = CaptureManager(browser_manager, CACHE_DIR)
+catalog_manager = CatalogManager(browser_manager, capture_manager, CACHE_DIR)
 _startup_task: Optional[asyncio.Task[None]] = None
 
 
@@ -1598,6 +2149,8 @@ async def _browser_startup_loop() -> None:
         try:
             if not browser_manager.ready:
                 await browser_manager.ensure_ready()
+            else:
+                await catalog_manager.maybe_opportunistic_sync()
         except Exception as exc:
             logger.debug("Browser startup loop error: %s", exc)
         await asyncio.sleep(15.0 if browser_manager.ready else 3.0)
@@ -1652,6 +2205,8 @@ async def health() -> dict[str, Any]:
 async def api_status() -> dict[str, Any]:
     ready = await browser_manager.ensure_ready()
     current_url, page_title = await browser_manager.refresh_page_meta()
+    if ready:
+        await catalog_manager.maybe_opportunistic_sync()
     sites = browser_manager.get_sites()
     return {
         "ok": True,
@@ -1668,6 +2223,30 @@ async def api_status() -> dict[str, Any]:
         "activeCapture": capture_manager.get_active_capture_summary(),
         "jobs": capture_manager.list_jobs(),
     }
+
+
+@app.get("/api/catalog", dependencies=[Depends(require_auth)])
+async def api_catalog() -> dict[str, Any]:
+    return catalog_manager.get_catalog()
+
+
+@app.post("/api/catalog/sync", dependencies=[Depends(require_auth)])
+async def api_catalog_sync() -> dict[str, Any]:
+    try:
+        return await catalog_manager.sync_catalog()
+    except BrowserError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/catalog/{book_id}/prepare", dependencies=[Depends(require_auth)])
+async def api_catalog_prepare(
+    book_id: str,
+    req: Optional[CatalogPrepareRequest] = None,
+) -> dict[str, Any]:
+    try:
+        return await catalog_manager.prepare_book(book_id, req or CatalogPrepareRequest())
+    except BrowserError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 @app.get("/api/frame.png", dependencies=[Depends(require_auth)])
@@ -1697,6 +2276,8 @@ async def api_input(req: InputRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
     except BrowserError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+    if req.type in ("launch", "navigate", "reload", "back", "forward", "tap"):
+        await catalog_manager.maybe_opportunistic_sync()
     return {
         "ok": True,
         "type": req.type,

@@ -58,6 +58,9 @@ All `/api/*` endpoints accept `Authorization: Bearer <REMOTE_READER_TOKEN>` when
 |---|---|
 | `GET /health` | Liveness, `backend: "chromium"`, `browserReady`, `adbConnected` (compat alias), `mode`, `display`, `currentUrl`, `pageTitle`, `activeCapture` |
 | `GET /api/status` | Full status including `sites`, backward-compatible `apps`, `currentUrl`, `pageTitle`, `display`, `activeCapture`, `jobs` |
+| `GET /api/catalog` | Merged catalog of discovered reader books + cached capture jobs (`books`, `lastSyncedAt`, `currentSite`) |
+| `POST /api/catalog/sync` | Scrape currently open Kindle Cloud Reader or Libby shelf DOM into persisted `catalog.json` |
+| `POST /api/catalog/{bookId}/prepare` | Return matching complete job or resize, open `openUrl`, and start capture linked to `catalogBookId` |
 | `WS /api/stream` | Live interactive stream (`format`, `quality`, `fps`, `preview1bit`, `renderMode`, `token`); pauses active capture |
 | `GET /api/frame.png` | Single PNG snapshot (`?preview1bit=0\|1&renderMode=text\|dither`) |
 | `POST /api/input` | Send `tap`, `swipe`, `key`, `text`, `launch`, `navigate`, `reload`, `back`, or `forward` |

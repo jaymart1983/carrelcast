@@ -125,6 +125,8 @@ class FakePage:
             return None
         if "activeElement" in script:
             return False
+        if "library-item-option-" in script:
+            return getattr(self, "scrape_payload", {"site": "kindle", "url": self.url, "books": []})
         return None
 
     async def screenshot(self, type: str = "png", quality: int | None = None, timeout: int = 10000) -> bytes:
@@ -168,11 +170,15 @@ def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         make_test_png(bg_rgb=(236, 229, 214), text_rect=(100, 200, 340, 320)),
         make_test_png(bg_rgb=(236, 229, 214), text_rect=(100, 200, 340, 320)),
     ]
+    cache_dir = tmp_path / "cache"
     fake_browser = FakeBrowserManager(frames, tmp_path / "profile")
-    cap_mgr = bridge_app.CaptureManager(fake_browser, tmp_path / "cache")
+    cap_mgr = bridge_app.CaptureManager(fake_browser, cache_dir)
+    cat_mgr = bridge_app.CatalogManager(fake_browser, cap_mgr, cache_dir)
 
     monkeypatch.setattr(bridge_app, "browser_manager", fake_browser)
     monkeypatch.setattr(bridge_app, "capture_manager", cap_mgr)
+    monkeypatch.setattr(bridge_app, "catalog_manager", cat_mgr)
+    monkeypatch.setattr(bridge_app, "CATALOG_PREPARE_SETTLE_S", 0.0)
     monkeypatch.setattr(bridge_app, "REMOTE_READER_TOKEN", "")
 
     with TestClient(bridge_app.app) as client:
@@ -497,3 +503,143 @@ def test_custom_sites_json_parsing():
     assert parsed == [
         {"id": "custom", "label": "Custom Reader", "url": "https://example.org/read", "turnMethod": "tap_right"}
     ]
+
+
+def test_catalog_sync_merge_and_prepare_workflow(test_client):
+    client, fake_browser, cap_mgr = test_client
+    page = fake_browser.fake_page
+    priv, pub = bce.generate_p256_keypair()
+
+    # Initially empty catalog
+    r0 = client.get("/api/catalog")
+    assert r0.status_code == 200
+    assert r0.json()["books"] == []
+    assert r0.json()["lastSyncedAt"] is None
+    assert r0.json()["currentSite"] == "kindle"
+
+    # Sync Kindle library DOM items
+    page.scrape_payload = {
+        "site": "kindle",
+        "url": "https://read.amazon.com/kindle-library",
+        "books": [
+            {
+                "id": "kindle:B08XYZ1234",
+                "site": "kindle",
+                "title": "Dune",
+                "author": "Frank Herbert",
+                "coverUrl": "https://m.media-amazon.com/images/I/dune.jpg",
+                "openUrl": "https://read.amazon.com/?asin=B08XYZ1234",
+            },
+            {
+                "id": "kindle:B09ABC5678",
+                "site": "kindle",
+                "title": "Hyperion",
+                "author": "Dan Simmons",
+                "coverUrl": None,
+                "openUrl": "https://read.amazon.com/?asin=B09ABC5678",
+            },
+        ],
+    }
+    r_sync = client.post("/api/catalog/sync")
+    assert r_sync.status_code == 200
+    sync_data = r_sync.json()
+    assert sync_data["lastSyncedAt"] is not None
+    assert len(sync_data["books"]) == 2
+    by_id = {b["id"]: b for b in sync_data["books"]}
+    assert by_id["kindle:B08XYZ1234"]["status"] == "available"
+    assert by_id["kindle:B08XYZ1234"]["openUrl"] == "https://read.amazon.com/?asin=B08XYZ1234"
+    assert (cap_mgr.cache_dir / "catalog.json").is_file()
+
+    # Syncing when currently inside a single book (empty scrape) MUST NOT wipe prior catalog!
+    page.scrape_payload = {"site": "kindle", "url": "https://read.amazon.com/?asin=B08XYZ1234", "books": []}
+    r_sync_empty = client.post("/api/catalog/sync")
+    assert r_sync_empty.status_code == 200
+    assert len(r_sync_empty.json()["books"]) == 2
+
+    # Syncing Libby merges into existing catalog without wiping Kindle books
+    page.url = "https://libbyapp.com/shelf"
+    page.scrape_payload = {
+        "site": "libby",
+        "url": "https://libbyapp.com/shelf",
+        "books": [
+            {
+                "id": "",
+                "site": "libby",
+                "title": "Piranesi",
+                "author": "Susanna Clarke",
+                "coverUrl": "https://img.overdrive.com/piranesi.jpg",
+                "openUrl": "https://libbyapp.com/open/loan/123",
+            }
+        ],
+    }
+    r_libby = client.post("/api/catalog/sync")
+    assert r_libby.status_code == 200
+    assert r_libby.json()["currentSite"] == "libby"
+    assert len(r_libby.json()["books"]) == 3
+
+    # Unknown book returns 404
+    assert client.post("/api/catalog/kindle:DOESNOTEXIST/prepare", json={}).status_code == 404
+
+    # Prepare Dune with BCE1 encryption & custom viewport
+    page.frame_idx = 0
+    r_prep = client.post(
+        "/api/catalog/kindle:B08XYZ1234/prepare",
+        json={
+            "recipientPubKey": pub.hex(),
+            "paceMs": 400,
+            "maxPages": 1,
+            "renderMode": "text",
+            "width": 480,
+            "height": 800,
+        },
+    )
+    assert r_prep.status_code == 200
+    job = r_prep.json()
+    assert job["complete"] is True
+    assert job["encrypted"] is True
+    assert job["catalogBookId"] == "kindle:B08XYZ1234"
+    assert page.url == "https://read.amazon.com/?asin=B08XYZ1234"
+
+    # Calling prepare again with matching params returns the existing completed job immediately!
+    r_prep_again = client.post(
+        "/api/catalog/kindle:B08XYZ1234/prepare",
+        json={
+            "recipientPubKey": pub.hex(),
+            "maxPages": 1,
+            "width": 480,
+            "height": 800,
+        },
+    )
+    assert r_prep_again.status_code == 200
+    assert r_prep_again.json()["jobId"] == job["jobId"]
+
+    # GET /api/catalog now reflects Dune as ready with jobId + encrypted=True
+    cat = client.get("/api/catalog").json()
+    dune = next(b for b in cat["books"] if b["id"] == "kindle:B08XYZ1234")
+    assert dune["status"] == "ready"
+    assert dune["jobId"] == job["jobId"]
+    assert dune["pagesCaptured"] == 1
+    assert dune["complete"] is True
+    assert dune["encrypted"] is True
+
+    # Download and decrypt the prepared book.bce
+    r_bce = client.get(f"/api/capture/{job['jobId']}/book.bce")
+    assert r_bce.status_code == 200
+    dec = bce.decrypt_bce(r_bce.content, priv)
+    assert dec.header.title == "Dune"
+    assert dec.header.author == "Frank Herbert"
+    assert len(dec.chunks[0]) == 48000
+
+    # Also confirm a standalone manual capture job appears merged in GET /api/catalog
+    r_manual = client.post(
+        "/api/capture/start",
+        json={"title": "Manual Capture", "maxPages": 1, "renderMode": "text"},
+    )
+    assert r_manual.status_code == 200
+    manual_job_id = r_manual.json()["jobId"]
+    cat2 = client.get("/api/catalog").json()
+    manual_entry = next(b for b in cat2["books"] if b["jobId"] == manual_job_id)
+    assert manual_entry["title"] == "Manual Capture"
+    assert manual_entry["status"] == "ready"
+    assert manual_entry["complete"] is True
+
