@@ -35,7 +35,7 @@ services:
       ADB_TARGET: ${ADB_TARGET:-redroid-x4pro:5555}
       CACHE_DIR: /data/cache
     ports:
-      - "${BRIDGE_PORT:-8780}:8780"
+      - "${BRIDGE_BIND_HOST:-127.0.0.1}:${BRIDGE_PORT:-8780}:8780"
     volumes:
       - ${CARRELCAST_DATA_DIR:-/mnt/user/appdata/carrelcast}/cache:/data/cache
     networks:
