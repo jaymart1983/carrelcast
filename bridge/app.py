@@ -53,6 +53,9 @@ DEFAULT_WIDTH = int(os.getenv("DEFAULT_WIDTH", "480"))
 DEFAULT_HEIGHT = int(os.getenv("DEFAULT_HEIGHT", "800"))
 DEFAULT_DPI = int(os.getenv("DEFAULT_DPI", "219"))
 DEFAULT_FONT_SCALE = round(max(0.70, min(2.00, float(os.getenv("DEFAULT_FONT_SCALE", "1.0")))), 2)
+# Kindle Cloud Reader drops out of discrete paginated mode into continuous vertical scroll
+# (and ignores ArrowLeft/ArrowRight) whenever CSS viewport width falls below ~360px.
+MIN_KINDLE_PAGINATED_CSS_WIDTH = 372
 MAX_EPUB_UPLOAD_BYTES = int(os.getenv("MAX_EPUB_UPLOAD_BYTES", str(100 * 1024 * 1024)))
 DEFAULT_USER_AGENT = os.getenv(
     "BROWSER_USER_AGENT",
@@ -246,6 +249,46 @@ _CLEAN_READER_JS = """
   }
 
   return { isBook: true, chromeVisible };
+}
+"""
+
+_SYNC_KINDLE_FONT_JS = """
+(extraScale) => {
+  try {
+    const host = (window.location.hostname || '').toLowerCase();
+    if (!host.includes('read.amazon.')) return { changed: false };
+    const raw = window.localStorage.getItem('TKWR_Display_Settings');
+    if (!raw) return { changed: false };
+    const cfg = JSON.parse(raw);
+    if (!cfg || typeof cfg !== 'object') return { changed: false };
+    const basePx = 19.8;
+    const baseIdx = 5;
+    const clampedExtra = Math.max(1.0, Math.min(2.0, Number(extraScale) || 1.0));
+    const targetPx = Math.round(basePx * clampedExtra * 10) / 10;
+    const targetIdx = Math.max(1, Math.min(11, Math.round(baseIdx + (clampedExtra - 1.0) * 10)));
+    const prevPx = Number(cfg.fontSize || 0);
+    const prevIdx = Number(cfg.fontSizeIndex || 0);
+    let changed = false;
+    if (Math.abs(prevPx - targetPx) >= 0.4 || prevIdx !== targetIdx) {
+      cfg.fontSize = targetPx;
+      cfg.fontSizeIndex = targetIdx;
+      changed = true;
+    }
+    if (cfg.sideMargins !== 'narrow') {
+      cfg.sideMargins = 'narrow';
+      changed = true;
+    }
+    if (cfg.maxNumberColumns !== 1) {
+      cfg.maxNumberColumns = 1;
+      changed = true;
+    }
+    if (changed) {
+      window.localStorage.setItem('TKWR_Display_Settings', JSON.stringify(cfg));
+    }
+    return { changed, targetPx, targetIdx };
+  } catch (_) {
+    return { changed: false };
+  }
 }
 """
 
@@ -742,17 +785,30 @@ class BrowserManager:
         dpi = int(self.display.get("dpi", DEFAULT_DPI))
         return round(max(0.5, min(3.0, scale * (dpi / float(DEFAULT_DPI)))), 3)
 
-    def css_viewport_metrics(self) -> tuple[int, int, float]:
+    @staticmethod
+    def _is_kindle_url(url: Optional[str]) -> bool:
+        host = (urlparse((url or "").strip()).hostname or "").lower()
+        return "read.amazon." in host
+
+    def css_viewport_metrics(self, url: Optional[str] = None) -> tuple[int, int, float]:
         """Compute logical CSS viewport (width, height) and deviceScaleFactor so
-        pages reflow text inside the reader width while rendering at exact target pixels."""
+        pages reflow text inside the reader width while rendering at exact target pixels.
+
+        On Kindle Cloud Reader (`read.amazon.*`), enforces a minimum CSS viewport width of
+        MIN_KINDLE_PAGINATED_CSS_WIDTH so Kindle stays in discrete paginated mode instead of
+        switching to continuous vertical scroll and ignoring ArrowLeft/ArrowRight.
+        """
         phys_w = clamp_int(int(self.display.get("width", DEFAULT_WIDTH)), 240, 2560)
         phys_h = clamp_int(int(self.display.get("height", DEFAULT_HEIGHT)), 240, 2560)
         scale = self.effective_zoom
         if abs(scale - 1.0) < 0.005:
             return phys_w, phys_h, 1.0
-        css_w = max(200, int(round(phys_w / scale)))
-        css_h = max(240, int(round(phys_h / scale)))
-        dpr = round(phys_w / float(css_w), 6)
+        active_url = url if url is not None else (self.cached_url() or self.start_url)
+        min_css_w = min(phys_w, MIN_KINDLE_PAGINATED_CSS_WIDTH) if self._is_kindle_url(active_url) else 200
+        css_w = max(min_css_w, int(round(phys_w / scale)))
+        effective_scale = phys_w / float(css_w)
+        css_h = max(240, int(round(phys_h / effective_scale)))
+        dpr = round(effective_scale, 6)
         return css_w, css_h, dpr
 
     def phys_to_css(self, x: float, y: float) -> tuple[int, int]:
@@ -975,7 +1031,8 @@ class BrowserManager:
             return None
 
     async def _apply_display_metrics(self, page: Any) -> None:
-        css_w, css_h, dpr = self.css_viewport_metrics()
+        page_url = getattr(page, "url", None) or self.cached_url() or self.start_url
+        css_w, css_h, dpr = self.css_viewport_metrics(url=page_url)
         try:
             await page.set_viewport_size({"width": css_w, "height": css_h})
         except Exception as exc:
@@ -1132,7 +1189,27 @@ class BrowserManager:
 
         page = await self._require_page()
         await self._apply_display_metrics(page)
+        await self._sync_kindle_font_settings(page)
         return dict(self.display)
+
+    async def _sync_kindle_font_settings(self, page: Any) -> None:
+        """Apply any font scaling above the Kindle paginated CSS width floor via Kindle's
+        native TKWR_Display_Settings so large font sizes still use discrete paginated mode."""
+        page_url = getattr(page, "url", None) or self.cached_url() or ""
+        if not self._is_kindle_url(page_url):
+            return
+        _, _, dpr = self.css_viewport_metrics(url=page_url)
+        extra_scale = max(1.0, self.effective_zoom / max(0.5, dpr))
+        try:
+            res = await asyncio.wait_for(
+                page.evaluate(_SYNC_KINDLE_FONT_JS, round(extra_scale, 3)),
+                timeout=2.0,
+            )
+            if isinstance(res, dict) and res.get("changed"):
+                await page.reload(wait_until="domcontentloaded", timeout=20000)
+                await self._apply_display_metrics(page)
+        except Exception as exc:
+            logger.debug("Kindle native font sync skipped: %s", exc)
 
     async def set_display_profile(self, width: int, height: int, dpi: int) -> dict[str, Any]:
         w = clamp_int(width, 240, 2560)

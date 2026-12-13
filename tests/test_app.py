@@ -343,28 +343,40 @@ def test_display_text_size_and_profile_resize(test_client):
     assert r.status_code == 200
     assert r.json()["display"]["fontScale"] == 1.15
     assert page.zoom == ""
-    assert page.viewport == {"width": round(480 / 1.15), "height": round(800 / 1.15)}
+    expected_w = round(480 / 1.15)
+    expected_h = round(800 / (480 / expected_w))
+    assert page.viewport == {"width": expected_w, "height": expected_h}
     method, params = cdp.calls[-1]
     assert method == "Emulation.setDeviceMetricsOverride"
-    assert params["width"] == round(480 / 1.15)
-    assert params["height"] == round(800 / 1.15)
-    assert params["deviceScaleFactor"] == pytest.approx(480 / round(480 / 1.15), rel=1e-4)
+    assert params["width"] == expected_w
+    assert params["height"] == expected_h
+    assert params["deviceScaleFactor"] == pytest.approx(480 / expected_w, rel=1e-4)
 
+    # On Kindle (read.amazon.com), CSS width stays >= MIN_KINDLE_PAGINATED_CSS_WIDTH (372)
+    # so Kindle Cloud Reader remains in discrete paginated mode instead of vertical scroll.
     r = client.post("/api/display/text-size", json={"fontScale": 1.5, "dpi": 219})
     assert r.status_code == 200
     assert r.json()["display"]["fontScale"] == 1.5
+    assert page.viewport == {"width": 372, "height": 620}
+    _, params = cdp.calls[-1]
+    assert params["width"] == 372
+    assert params["height"] == 620
+    assert params["deviceScaleFactor"] == pytest.approx(480 / 372, rel=1e-4)
+
+    # Tap at physical center (240, 400) scales to Kindle CSS viewport center (186, 310)
+    page.events.clear()
+    tap_resp = client.post("/api/input", json={"type": "tap", "x": 240, "y": 400})
+    assert tap_resp.status_code == 200
+    clicks = [e for e in page.events if e[0] == "click"]
+    assert clicks == [("click", 186, 310)]
+
+    # On non-Kindle sites (e.g. Libby), viewport scales freely down to 320x533 at 1.5x.
+    assert client.post("/api/input", json={"type": "launch", "package": "libby"}).status_code == 200
     assert page.viewport == {"width": 320, "height": 533}
     _, params = cdp.calls[-1]
     assert params["width"] == 320
     assert params["height"] == 533
     assert params["deviceScaleFactor"] == pytest.approx(1.5, rel=1e-4)
-
-    # Tap at physical center (240, 400) scales to CSS viewport center (160, 266/267)
-    page.events.clear()
-    tap_resp = client.post("/api/input", json={"type": "tap", "x": 240, "y": 400})
-    assert tap_resp.status_code == 200
-    clicks = [e for e in page.events if e[0] == "click"]
-    assert clicks == [("click", 160, 266)] or clicks == [("click", 160, 267)]
 
     # Off-by-1px raw screenshot is normalized back to exact target reader pixels
     off_by_one = make_test_png(width=479, height=799)
