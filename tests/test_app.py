@@ -139,7 +139,14 @@ class FakePage:
             return getattr(self, "scrape_payload", {"site": "kindle", "url": self.url, "books": []})
         return None
 
-    async def screenshot(self, type: str = "png", quality: int | None = None, timeout: int = 10000) -> bytes:
+    async def screenshot(
+        self,
+        type: str = "png",
+        quality: int | None = None,
+        timeout: int = 10000,
+        clip: dict | None = None,
+    ) -> bytes:
+        self.last_clip = clip
         idx = min(self.frame_idx, len(self.frames) - 1)
         png_bytes = self.frames[idx]
         if type == "jpeg":
@@ -396,6 +403,18 @@ def test_display_text_size_and_profile_resize(test_client):
     assert r.status_code == 200
     assert r.json()["display"]["width"] == 600
     assert page.viewport == {"width": 600, "height": 800}
+
+    # On an open Kindle book (?asin=...), viewport overscans past Kindle's desktop gutters
+    # and passes an exact clip rect to page.screenshot() while mapping taps inside the clip.
+    assert client.post("/api/display/profile", json={"width": 480, "height": 800, "dpi": 219}).status_code == 200
+    assert client.post("/api/display/text-size", json={"fontScale": 1.25}).status_code == 200
+    assert client.post("/api/input", json={"type": "navigate", "url": "https://read.amazon.com/?asin=B0GR711WBV"}).status_code == 200
+    assert page.viewport == {"width": 500, "height": 776}
+    assert client.get("/api/frame.png").status_code == 200
+    assert page.last_clip == {"x": 58, "y": 54, "width": 384, "height": 640}
+    page.events.clear()
+    assert client.post("/api/input", json={"type": "tap", "x": 240, "y": 400}).status_code == 200
+    assert [e for e in page.events if e[0] == "click"] == [("click", 250, 374)]
 
 
 def test_frame_preview1bit_modes_and_ws_stream(test_client):

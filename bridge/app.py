@@ -248,7 +248,49 @@ _CLEAN_READER_JS = """
     (document.head || document.documentElement).appendChild(style);
   }
 
-  return { isBook: true, chromeVisible };
+  // Auto-dismiss Kindle's "Most Recent Page Read" / Whispersync modal by clicking "No"
+  // so it never blocks reading or gets burned into captured .bce pages.
+  const dismissSyncDialog = () => {
+    try {
+      const candidates = document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"], .a-popover-modal, .a-modal-scroller, ion-modal, div'
+      );
+      for (const el of candidates) {
+        if (!isVisible(el)) continue;
+        const txt = (el.innerText || el.textContent || '').toLowerCase();
+        if (
+          txt.length > 10 &&
+          txt.length < 400 &&
+          (txt.includes('most recent page') ||
+            txt.includes('furthest page') ||
+            txt.includes('last page read'))
+        ) {
+          const btns = el.querySelectorAll('button, [role="button"], input[type="button"]');
+          for (const btn of btns) {
+            const label = (btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '')
+              .trim()
+              .toLowerCase();
+            if (label === 'no' || label === 'cancel' || label === 'stay') {
+              btn.click();
+              return true;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
+  };
+
+  const dismissedSyncDialog = dismissSyncDialog();
+  if (!window.__carrelcastSyncObserver && document.body && typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => {
+      dismissSyncDialog();
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+    window.__carrelcastSyncObserver = obs;
+  }
+
+  return { isBook: true, chromeVisible, dismissedSyncDialog };
 }
 """
 
@@ -790,36 +832,85 @@ class BrowserManager:
         host = (urlparse((url or "").strip()).hostname or "").lower()
         return "read.amazon." in host
 
-    def css_viewport_metrics(self, url: Optional[str] = None) -> tuple[int, int, float]:
-        """Compute logical CSS viewport (width, height) and deviceScaleFactor so
-        pages reflow text inside the reader width while rendering at exact target pixels.
+    @staticmethod
+    def _is_kindle_book_url(url: Optional[str]) -> bool:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        if "read.amazon." not in host:
+            return False
+        path = (parsed.path or "").lower()
+        query = (parsed.query or "").lower()
+        if "/kindle-library" in path or "/ap/signin" in path or "/signin" in path:
+            return False
+        return "asin=" in query or "/reader" in path
 
-        On Kindle Cloud Reader (`read.amazon.*`), enforces a minimum CSS viewport width of
-        MIN_KINDLE_PAGINATED_CSS_WIDTH so Kindle stays in discrete paginated mode instead of
-        switching to continuous vertical scroll and ignoring ArrowLeft/ArrowRight.
+    def viewport_layout(
+        self, url: Optional[str] = None
+    ) -> tuple[int, int, float, Optional[dict[str, int]]]:
+        """Compute Chromium CSS viewport (vp_w, vp_h), deviceScaleFactor, and optional
+        screenshot clip rect `{x, y, width, height}`.
+
+        On open Kindle Cloud Reader book pages (`read.amazon.*/?asin=...`), Kindle reserves
+        large desktop gutters (~20px + 10% width on left/right, ~68px top, ~96px bottom) even
+        in narrow-margin mode. Overscanning the viewport by the dead outer gutter and clipping
+        to the inner text box yields crisp ~15px e-ink margins at 1:1 physical pixels while
+        keeping `vp_w >= MIN_KINDLE_PAGINATED_CSS_WIDTH` so Kindle stays strictly paginated.
         """
         phys_w = clamp_int(int(self.display.get("width", DEFAULT_WIDTH)), 240, 2560)
         phys_h = clamp_int(int(self.display.get("height", DEFAULT_HEIGHT)), 240, 2560)
         scale = self.effective_zoom
-        if abs(scale - 1.0) < 0.005:
-            return phys_w, phys_h, 1.0
         active_url = url if url is not None else (self.cached_url() or self.start_url)
+
+        if self._is_kindle_book_url(active_url):
+            # Target logical CSS size of the cropped frame that maps 1:1 to (phys_w, phys_h).
+            target_css_w = phys_w if abs(scale - 1.0) < 0.005 else max(240, int(round(phys_w / scale)))
+            effective_scale = phys_w / float(target_css_w)
+            target_css_h = max(240, int(round(phys_h / effective_scale)))
+            dpr = round(effective_scale, 6)
+
+            # Kindle horizontal gutter = 20 + 0.10 * vp_w; keep ~12px CSS visible margin each side.
+            vp_css_w = max(
+                min(phys_w, MIN_KINDLE_PAGINATED_CSS_WIDTH),
+                int(round((target_css_w + 16) / 0.80)),
+            )
+            crop_x = max(0, (vp_css_w - target_css_w) // 2)
+            # Kindle vertical gutters = ~68px top, ~96px bottom; trim 54px top + 82px bottom.
+            crop_y = 54
+            vp_css_h = target_css_h + 136
+            clip = {
+                "x": crop_x,
+                "y": crop_y,
+                "width": target_css_w,
+                "height": target_css_h,
+            }
+            return vp_css_w, vp_css_h, dpr, clip
+
+        if abs(scale - 1.0) < 0.005:
+            return phys_w, phys_h, 1.0, None
         min_css_w = min(phys_w, MIN_KINDLE_PAGINATED_CSS_WIDTH) if self._is_kindle_url(active_url) else 200
         css_w = max(min_css_w, int(round(phys_w / scale)))
         effective_scale = phys_w / float(css_w)
         css_h = max(240, int(round(phys_h / effective_scale)))
         dpr = round(effective_scale, 6)
-        return css_w, css_h, dpr
+        return css_w, css_h, dpr, None
+
+    def css_viewport_metrics(self, url: Optional[str] = None) -> tuple[int, int, float]:
+        vp_w, vp_h, dpr, _ = self.viewport_layout(url=url)
+        return vp_w, vp_h, dpr
 
     def phys_to_css(self, x: float, y: float) -> tuple[int, int]:
         """Map physical frame coordinates (0..width, 0..height) to CSS viewport coordinates."""
         phys_w = max(1, int(self.display.get("width", DEFAULT_WIDTH)))
         phys_h = max(1, int(self.display.get("height", DEFAULT_HEIGHT)))
-        css_w, css_h, _ = self.css_viewport_metrics()
-        if css_w == phys_w and css_h == phys_h:
+        vp_w, vp_h, _, clip = self.viewport_layout()
+        if clip is not None:
+            cx = clip["x"] + int(round(float(x) * clip["width"] / phys_w))
+            cy = clip["y"] + int(round(float(y) * clip["height"] / phys_h))
+            return max(0, min(vp_w - 1, cx)), max(0, min(vp_h - 1, cy))
+        if vp_w == phys_w and vp_h == phys_h:
             return int(round(x)), int(round(y))
-        cx = max(0, min(css_w - 1, int(round(float(x) * css_w / phys_w))))
-        cy = max(0, min(css_h - 1, int(round(float(y) * css_h / phys_h))))
+        cx = max(0, min(vp_w - 1, int(round(float(x) * vp_w / phys_w))))
+        cy = max(0, min(vp_h - 1, int(round(float(y) * vp_h / phys_h))))
         return cx, cy
 
     def get_sites(self) -> list[dict[str, str]]:
@@ -1135,8 +1226,13 @@ class BrowserManager:
 
     async def screenshot_png(self, timeout: float = 10.0) -> bytes:
         page = await self._require_page()
+        page_url = getattr(page, "url", None) or self.cached_url() or self.start_url
+        _, _, _, clip = self.viewport_layout(url=page_url)
         try:
-            data = await page.screenshot(type="png", timeout=int(timeout * 1000))
+            kwargs: dict[str, Any] = {"type": "png", "timeout": int(timeout * 1000)}
+            if clip is not None:
+                kwargs["clip"] = clip
+            data = await page.screenshot(**kwargs)
         except Exception as exc:
             raise BrowserError(f"Browser PNG screenshot failed: {exc}") from exc
         if not data or not data.startswith(PNG_MAGIC):
@@ -1150,8 +1246,13 @@ class BrowserManager:
     async def screenshot_jpeg(self, quality: int = 75, timeout: float = 10.0) -> bytes:
         page = await self._require_page()
         q = clamp_int(quality, 20, 95)
+        page_url = getattr(page, "url", None) or self.cached_url() or self.start_url
+        _, _, _, clip = self.viewport_layout(url=page_url)
         try:
-            data = await page.screenshot(type="jpeg", quality=q, timeout=int(timeout * 1000))
+            kwargs: dict[str, Any] = {"type": "jpeg", "quality": q, "timeout": int(timeout * 1000)}
+            if clip is not None:
+                kwargs["clip"] = clip
+            data = await page.screenshot(**kwargs)
         except Exception as exc:
             raise BrowserError(f"Browser JPEG screenshot failed: {exc}") from exc
         if not data:
@@ -1799,7 +1900,7 @@ class CaptureManager:
             job_title = (title or "").strip() or f"Capture {ts_slug}"
             job_author = (author or "").strip()
             single_page = max_pages == 1
-            extra_meta: dict[str, Any] = {"cleanReader": True}
+            extra_meta: dict[str, Any] = {"cleanReader": True, "cleanReaderVersion": 2}
             if catalog_book_id:
                 extra_meta["catalogBookId"] = catalog_book_id
             effective_site = site or self.browser.detect_site()
@@ -2521,7 +2622,7 @@ class CatalogManager:
             )
             if not same_book:
                 continue
-            if not bool(m.get("cleanReader", False)):
+            if not bool(m.get("cleanReader", False)) or int(m.get("cleanReaderVersion", 0)) < 2:
                 continue
             if bool(m.get("encrypted", False)) != want_encrypted:
                 continue
