@@ -141,21 +141,6 @@ _INIT_SCRIPT = """
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   } catch (_) {}
-  const applyZoom = async () => {
-    try {
-      if (typeof window.__carrelcastGetZoom === 'function') {
-        const z = await window.__carrelcastGetZoom();
-        if (document.documentElement && z) {
-          document.documentElement.style.zoom = String(z);
-        }
-      }
-    } catch (_) {}
-  };
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', applyZoom, { once: true });
-  } else {
-    applyZoom();
-  }
 })();
 """
 
@@ -548,6 +533,29 @@ def png_to_jpeg(png_bytes: bytes, quality: int = 75) -> bytes:
         return buf.getvalue()
 
 
+def normalize_frame_size(
+    image_bytes: bytes,
+    target_width: int,
+    target_height: int,
+    *,
+    fmt: Literal["PNG", "JPEG"],
+    quality: int = 75,
+) -> bytes:
+    """Ensure captured frames match exact target physical reader pixels."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        if img.size == (target_width, target_height):
+            return image_bytes
+        resized = img.convert("RGB").resize(
+            (target_width, target_height), Image.Resampling.LANCZOS
+        )
+        buf = io.BytesIO()
+        if fmt == "JPEG":
+            resized.save(buf, format="JPEG", quality=clamp_int(quality, 20, 95), optimize=True)
+        else:
+            resized.save(buf, format="PNG")
+        return buf.getvalue()
+
+
 def encode_1bit_raw(
     png_bytes: bytes,
     render_mode: RenderMode = "text",
@@ -621,12 +629,37 @@ class BrowserManager:
         self._playwright: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._cdp_sessions: dict[int, Any] = {}
 
     @property
     def effective_zoom(self) -> float:
         scale = float(self.display.get("fontScale", 1.0))
         dpi = int(self.display.get("dpi", DEFAULT_DPI))
         return round(max(0.5, min(3.0, scale * (dpi / float(DEFAULT_DPI)))), 3)
+
+    def css_viewport_metrics(self) -> tuple[int, int, float]:
+        """Compute logical CSS viewport (width, height) and deviceScaleFactor so
+        pages reflow text inside the reader width while rendering at exact target pixels."""
+        phys_w = clamp_int(int(self.display.get("width", DEFAULT_WIDTH)), 240, 2560)
+        phys_h = clamp_int(int(self.display.get("height", DEFAULT_HEIGHT)), 240, 2560)
+        scale = self.effective_zoom
+        if abs(scale - 1.0) < 0.005:
+            return phys_w, phys_h, 1.0
+        css_w = max(200, int(round(phys_w / scale)))
+        css_h = max(240, int(round(phys_h / scale)))
+        dpr = round(phys_w / float(css_w), 6)
+        return css_w, css_h, dpr
+
+    def phys_to_css(self, x: float, y: float) -> tuple[int, int]:
+        """Map physical frame coordinates (0..width, 0..height) to CSS viewport coordinates."""
+        phys_w = max(1, int(self.display.get("width", DEFAULT_WIDTH)))
+        phys_h = max(1, int(self.display.get("height", DEFAULT_HEIGHT)))
+        css_w, css_h, _ = self.css_viewport_metrics()
+        if css_w == phys_w and css_h == phys_h:
+            return int(round(x)), int(round(y))
+        cx = max(0, min(css_w - 1, int(round(float(x) * css_w / phys_w))))
+        cy = max(0, min(css_h - 1, int(round(float(y) * css_h / phys_h))))
+        return cx, cy
 
     def get_sites(self) -> list[dict[str, str]]:
         return [dict(s) for s in self.sites]
@@ -666,8 +699,22 @@ class BrowserManager:
                 except OSError as exc:
                     logger.debug("Could not remove stale %s: %s", lock_path, exc)
 
+    def _attach_page_hooks(self, page: Any) -> None:
+        if not hasattr(page, "on"):
+            return
+        page_key = id(page)
+
+        def _on_close(*_args: Any) -> None:
+            self._cdp_sessions.pop(page_key, None)
+
+        try:
+            page.on("close", _on_close)
+        except Exception:
+            pass
+
     def _on_new_page(self, page: Any) -> None:
         self._page = page
+        self._attach_page_hooks(page)
         try:
             asyncio.get_running_loop().create_task(self._configure_new_page(page))
         except RuntimeError:
@@ -675,10 +722,7 @@ class BrowserManager:
 
     async def _configure_new_page(self, page: Any) -> None:
         try:
-            await page.set_viewport_size(
-                {"width": int(self.display["width"]), "height": int(self.display["height"])}
-            )
-            await self._apply_zoom(page)
+            await self._apply_display_metrics(page)
             await self.refresh_page_meta()
         except Exception as exc:
             logger.debug("Configure new page failed: %s", exc)
@@ -693,14 +737,14 @@ class BrowserManager:
             self._page = open_pages[-1]
         else:
             self._page = await self._context.new_page()
-            await self._page.set_viewport_size(
-                {"width": int(self.display["width"]), "height": int(self.display["height"])}
-            )
+            self._attach_page_hooks(self._page)
+            await self._apply_display_metrics(self._page)
         return self._page
 
     async def _teardown_locked(self) -> None:
         self.ready = False
         self._page = None
+        self._cdp_sessions.clear()
         ctx = self._context
         self._context = None
         if ctx is not None:
@@ -736,14 +780,15 @@ class BrowserManager:
                 self.profile_dir.mkdir(parents=True, exist_ok=True)
                 self._cleanup_stale_locks()
                 self._playwright = await async_playwright().start()
+                css_w, css_h, dpr = self.css_viewport_metrics()
                 self._context = await self._playwright.chromium.launch_persistent_context(
                     user_data_dir=str(self.profile_dir),
                     headless=True,
                     viewport={
-                        "width": int(self.display["width"]),
-                        "height": int(self.display["height"]),
+                        "width": css_w,
+                        "height": css_h,
                     },
-                    device_scale_factor=1,
+                    device_scale_factor=dpr,
                     user_agent=self.user_agent,
                     args=[
                         "--disable-blink-features=AutomationControlled",
@@ -754,10 +799,6 @@ class BrowserManager:
                     ],
                     ignore_default_args=["--enable-automation"],
                 )
-                await self._context.expose_function(
-                    "__carrelcastGetZoom",
-                    lambda: self.effective_zoom,
-                )
                 await self._context.add_init_script(_INIT_SCRIPT)
                 self._context.on("page", self._on_new_page)
 
@@ -766,9 +807,8 @@ class BrowserManager:
                 else:
                     self._page = await self._context.new_page()
 
-                await self._page.set_viewport_size(
-                    {"width": int(self.display["width"]), "height": int(self.display["height"])}
-                )
+                self._attach_page_hooks(self._page)
+                await self._apply_display_metrics(self._page)
                 self.ready = True
 
                 cur_url = (self._page.url or "").strip()
@@ -785,7 +825,7 @@ class BrowserManager:
                             self.start_url,
                             nav_exc,
                         )
-                await self._apply_zoom(self._page)
+                await self._apply_display_metrics(self._page)
                 await self.refresh_page_meta()
                 logger.info(
                     "Persistent Chromium ready (profile=%s, viewport=%dx%d, url=%s)",
@@ -814,15 +854,76 @@ class BrowserManager:
             self.ready = False
             raise BrowserError(f"Browser page unavailable: {exc}") from exc
 
-    async def _apply_zoom(self, page: Any) -> None:
-        zoom = self.effective_zoom
+    async def _get_cdp_session(self, page: Any) -> Any:
+        key = id(page)
+        cached = self._cdp_sessions.get(key)
+        if cached is not None:
+            return cached
+        if self._context is None or not hasattr(self._context, "new_cdp_session"):
+            return None
+        try:
+            cdp = await self._context.new_cdp_session(page)
+            self._cdp_sessions[key] = cdp
+            return cdp
+        except Exception as exc:
+            logger.debug("CDP session unavailable: %s", exc)
+            return None
+
+    async def _apply_display_metrics(self, page: Any) -> None:
+        css_w, css_h, dpr = self.css_viewport_metrics()
+        try:
+            await page.set_viewport_size({"width": css_w, "height": css_h})
+        except Exception as exc:
+            raise BrowserError(f"Viewport resize failed: {exc}") from exc
+
+        cdp = await self._get_cdp_session(page)
+        if cdp is not None:
+            try:
+                await cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": css_w,
+                        "height": css_h,
+                        "deviceScaleFactor": dpr,
+                        "mobile": False,
+                        "screenWidth": css_w,
+                        "screenHeight": css_h,
+                    },
+                )
+            except Exception as exc:
+                # Recreate CDP session once if target navigated/reattached
+                self._cdp_sessions.pop(id(page), None)
+                logger.debug("CDP setDeviceMetricsOverride retrying once: %s", exc)
+                cdp = await self._get_cdp_session(page)
+                if cdp is not None:
+                    try:
+                        await cdp.send(
+                            "Emulation.setDeviceMetricsOverride",
+                            {
+                                "width": css_w,
+                                "height": css_h,
+                                "deviceScaleFactor": dpr,
+                                "mobile": False,
+                                "screenWidth": css_w,
+                                "screenHeight": css_h,
+                            },
+                        )
+                    except Exception as exc2:
+                        logger.warning("CDP setDeviceMetricsOverride failed: %s", exc2)
+
         try:
             await page.evaluate(
-                "(z) => { if (document.documentElement) document.documentElement.style.zoom = String(z); }",
-                zoom,
+                """() => {
+                  try {
+                    if (document.documentElement && document.documentElement.style.zoom) {
+                      document.documentElement.style.zoom = '';
+                    }
+                    window.dispatchEvent(new Event('resize'));
+                  } catch (_) {}
+                }"""
             )
         except Exception as exc:
-            logger.debug("Zoom evaluation skipped: %s", exc)
+            logger.debug("Resize reflow event skipped: %s", exc)
 
     async def refresh_page_meta(self) -> tuple[str, str]:
         if not self.ready or self._page is None:
@@ -855,7 +956,11 @@ class BrowserManager:
             raise BrowserError(f"Browser PNG screenshot failed: {exc}") from exc
         if not data or not data.startswith(PNG_MAGIC):
             raise BrowserError("Browser screenshot returned invalid PNG data")
-        return data
+        phys_w = int(self.display["width"])
+        phys_h = int(self.display["height"])
+        return await asyncio.to_thread(
+            normalize_frame_size, data, phys_w, phys_h, fmt="PNG"
+        )
 
     async def screenshot_jpeg(self, quality: int = 75, timeout: float = 10.0) -> bytes:
         page = await self._require_page()
@@ -866,7 +971,11 @@ class BrowserManager:
             raise BrowserError(f"Browser JPEG screenshot failed: {exc}") from exc
         if not data:
             raise BrowserError("Browser screenshot returned empty JPEG data")
-        return data
+        phys_w = int(self.display["width"])
+        phys_h = int(self.display["height"])
+        return await asyncio.to_thread(
+            normalize_frame_size, data, phys_w, phys_h, fmt="JPEG", quality=q
+        )
 
     async def set_text_size(
         self,
@@ -894,7 +1003,7 @@ class BrowserManager:
         self.display["dpi"] = target_dpi
 
         page = await self._require_page()
-        await self._apply_zoom(page)
+        await self._apply_display_metrics(page)
         return dict(self.display)
 
     async def set_display_profile(self, width: int, height: int, dpi: int) -> dict[str, Any]:
@@ -906,11 +1015,7 @@ class BrowserManager:
         self.display["dpi"] = d
 
         page = await self._require_page()
-        try:
-            await page.set_viewport_size({"width": w, "height": h})
-        except Exception as exc:
-            raise BrowserError(f"Viewport resize failed: {exc}") from exc
-        await self._apply_zoom(page)
+        await self._apply_display_metrics(page)
         return dict(self.display)
 
     async def navigate(self, url: str) -> None:
@@ -920,7 +1025,7 @@ class BrowserManager:
             await page.goto(target, wait_until="domcontentloaded", timeout=30000)
         except Exception as exc:
             raise BrowserError(f"Navigation to {target} failed: {exc}") from exc
-        await self._apply_zoom(page)
+        await self._apply_display_metrics(page)
         await self.refresh_page_meta()
 
     async def reload(self) -> None:
@@ -929,7 +1034,7 @@ class BrowserManager:
             await page.reload(wait_until="domcontentloaded", timeout=20000)
         except Exception as exc:
             raise BrowserError(f"Page reload failed: {exc}") from exc
-        await self._apply_zoom(page)
+        await self._apply_display_metrics(page)
         await self.refresh_page_meta()
 
     async def go_back(self) -> None:
@@ -946,7 +1051,7 @@ class BrowserManager:
                         page = self._page
         except Exception as exc:
             logger.debug("go_back returned cleanly after warning: %s", exc)
-        await self._apply_zoom(page)
+        await self._apply_display_metrics(page)
         await self.refresh_page_meta()
 
     async def go_forward(self) -> None:
@@ -955,7 +1060,7 @@ class BrowserManager:
             await page.go_forward(wait_until="domcontentloaded", timeout=15000)
         except Exception as exc:
             logger.debug("go_forward returned cleanly after warning: %s", exc)
-        await self._apply_zoom(page)
+        await self._apply_display_metrics(page)
         await self.refresh_page_meta()
 
     @staticmethod
@@ -1027,9 +1132,10 @@ class BrowserManager:
         if input_type == "tap":
             x = int(payload["x"])
             y = int(payload["y"])
+            cx, cy = self.phys_to_css(x, y)
             page = await self._require_page()
             try:
-                await page.mouse.click(x, y)
+                await page.mouse.click(cx, cy)
             except Exception as exc:
                 raise BrowserError(f"Mouse click failed: {exc}") from exc
             await self.refresh_page_meta()
@@ -1043,13 +1149,16 @@ class BrowserManager:
             dur = clamp_int(int(payload.get("durationMs", 250)), 10, 5000)
             dx = x2 - x1
             dy = y2 - y1
+            cx1, cy1 = self.phys_to_css(x1, y1)
+            cx2, cy2 = self.phys_to_css(x2, y2)
+            css_dy = cy2 - cy1
             page = await self._require_page()
             try:
                 if abs(dy) >= abs(dx) and abs(dy) > 10:
                     # Vertical swipe -> smooth mouse wheel scroll (finger up = scroll down).
-                    await page.mouse.move(x1, y1)
+                    await page.mouse.move(cx1, cy1)
                     steps = clamp_int(dur // 40, 3, 12)
-                    step_dy = -float(dy) / steps
+                    step_dy = -float(css_dy if css_dy != 0 else dy) / steps
                     for _ in range(steps):
                         await page.mouse.wheel(0, step_dy)
                         await asyncio.sleep(0.015)
@@ -1058,9 +1167,9 @@ class BrowserManager:
                     await page.keyboard.press("ArrowRight" if dx < 0 else "ArrowLeft")
                 else:
                     steps = clamp_int(dur // 20, 4, 25)
-                    await page.mouse.move(x1, y1)
+                    await page.mouse.move(cx1, cy1)
                     await page.mouse.down()
-                    await page.mouse.move(x2, y2, steps=steps)
+                    await page.mouse.move(cx2, cy2, steps=steps)
                     await page.mouse.up()
             except Exception as exc:
                 raise BrowserError(f"Swipe input failed: {exc}") from exc
