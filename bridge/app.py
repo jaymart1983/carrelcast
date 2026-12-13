@@ -52,6 +52,7 @@ REMOTE_READER_TOKEN = (
 DEFAULT_WIDTH = int(os.getenv("DEFAULT_WIDTH", "480"))
 DEFAULT_HEIGHT = int(os.getenv("DEFAULT_HEIGHT", "800"))
 DEFAULT_DPI = int(os.getenv("DEFAULT_DPI", "219"))
+DEFAULT_FONT_SCALE = round(max(0.70, min(2.00, float(os.getenv("DEFAULT_FONT_SCALE", "1.0")))), 2)
 MAX_EPUB_UPLOAD_BYTES = int(os.getenv("MAX_EPUB_UPLOAD_BYTES", str(100 * 1024 * 1024)))
 DEFAULT_USER_AGENT = os.getenv(
     "BROWSER_USER_AGENT",
@@ -142,6 +143,110 @@ _INIT_SCRIPT = """
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   } catch (_) {}
 })();
+"""
+
+_CLEAN_READER_JS = """
+() => {
+  const STYLE_ID = '__carrelcast_clean_reader';
+  const href = window.location.href || '';
+  const host = (window.location.hostname || '').toLowerCase();
+  const path = (window.location.pathname || '').toLowerCase();
+  const search = (window.location.search || '').toLowerCase();
+  const isKindleBook =
+    host.includes('read.amazon.com') &&
+    !path.includes('/kindle-library') &&
+    !path.includes('/ap/signin') &&
+    !path.includes('/signin') &&
+    (search.includes('asin=') || path.includes('/reader') || path === '/' || path === '');
+
+  const existing = document.getElementById(STYLE_ID);
+  if (!isKindleBook) {
+    if (existing) existing.remove();
+    return { isBook: false, chromeVisible: false };
+  }
+
+  // Detect whether Kindle's floating toolbar / scrubber is currently shown.
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.05) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4;
+  };
+  let chromeVisible = false;
+  const buttons = document.querySelectorAll('button, [role="button"], [role="slider"], header, nav');
+  for (const el of buttons) {
+    const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).toLowerCase();
+    if (
+      (label.includes('kindle library') ||
+        label.includes('display settings') ||
+        label.includes('font') ||
+        label.includes('bookmark') ||
+        label.includes('search') ||
+        el.getAttribute('role') === 'slider') &&
+      isVisible(el)
+    ) {
+      chromeVisible = true;
+      break;
+    }
+  }
+
+  if (!existing) {
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+      /* Hide Kindle Cloud Reader chrome overlays (toolbar, scrubber, bookmark ribbon, hover arrows) */
+      header,
+      footer,
+      nav,
+      [role="banner"],
+      [role="navigation"],
+      [role="contentinfo"],
+      [role="slider"],
+      [id*="top-menu"],
+      [id*="bottom-menu"],
+      [id*="reader-header"],
+      [id*="reader-footer"],
+      [id*="scrubber"],
+      [id*="chevron"],
+      [id*="bookmark"],
+      [class*="top-chrome"],
+      [class*="bottom-chrome"],
+      [class*="TopChrome"],
+      [class*="BottomChrome"],
+      [class*="kr-header"],
+      [class*="kr-footer"],
+      [class*="scrubber"],
+      [class*="Scrubber"],
+      [class*="chevron"],
+      [class*="Chevron"],
+      [class*="page-turn"],
+      [class*="PageTurn"],
+      [class*="bookmark"],
+      [class*="Bookmark"],
+      button[aria-label*="Kindle Library" i],
+      button[aria-label*="Previous" i],
+      button[aria-label*="Next" i],
+      button[aria-label*="Bookmark" i],
+      button[aria-label*="Search" i],
+      button[aria-label*="Display" i],
+      button[aria-label*="Full screen" i],
+      button[aria-label*="Fullscreen" i],
+      ion-header,
+      ion-footer,
+      ion-toolbar {
+        opacity: 0 !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  return { isBook: true, chromeVisible };
+}
 """
 
 _CATALOG_SCRAPE_JS = """
@@ -621,7 +726,7 @@ class BrowserManager:
             "width": DEFAULT_WIDTH,
             "height": DEFAULT_HEIGHT,
             "dpi": DEFAULT_DPI,
-            "fontScale": 1.0,
+            "fontScale": DEFAULT_FONT_SCALE,
         }
         self.current_url: str = ""
         self.page_title: str = ""
@@ -924,6 +1029,29 @@ class BrowserManager:
             )
         except Exception as exc:
             logger.debug("Resize reflow event skipped: %s", exc)
+        await self.apply_clean_reader_mode(page, dismiss_chrome=False)
+
+    async def apply_clean_reader_mode(
+        self,
+        page: Any = None,
+        *,
+        dismiss_chrome: bool = False,
+    ) -> bool:
+        """Hide web reader chrome overlays (Kindle top bar, scrubber, bookmark ribbon, arrows)
+        on open book pages without affecting library or sign-in screens."""
+        try:
+            target = page if page is not None else await self._require_page()
+            res = await asyncio.wait_for(target.evaluate(_CLEAN_READER_JS), timeout=2.0)
+            if isinstance(res, dict) and res.get("isBook"):
+                if dismiss_chrome and res.get("chromeVisible"):
+                    css_w, css_h, _ = self.css_viewport_metrics()
+                    await target.mouse.click(css_w // 2, css_h // 2)
+                    await asyncio.sleep(0.25)
+                    await asyncio.wait_for(target.evaluate(_CLEAN_READER_JS), timeout=2.0)
+                return True
+        except Exception as exc:
+            logger.debug("Clean reader mode skipped: %s", exc)
+        return False
 
     async def refresh_page_meta(self) -> tuple[str, str]:
         if not self.ready or self._page is None:
@@ -991,7 +1119,7 @@ class BrowserManager:
         elif action == "smaller":
             target_scale = clamp_float(target_scale - 0.15, 0.70, 2.00)
         elif action == "reset":
-            target_scale = 1.0
+            target_scale = DEFAULT_FONT_SCALE
             target_dpi = DEFAULT_DPI
 
         if font_scale is not None:
@@ -1584,6 +1712,7 @@ class CaptureManager:
             if not await self.browser.ensure_ready():
                 raise HTTPException(status_code=503, detail="Chromium browser is not ready")
 
+            await self.browser.apply_clean_reader_mode(dismiss_chrome=True)
             display = dict(self.browser.display)
             png_bytes = await self.browser.screenshot_png()
 
@@ -1593,7 +1722,7 @@ class CaptureManager:
             job_title = (title or "").strip() or f"Capture {ts_slug}"
             job_author = (author or "").strip()
             single_page = max_pages == 1
-            extra_meta: dict[str, Any] = {}
+            extra_meta: dict[str, Any] = {"cleanReader": True}
             if catalog_book_id:
                 extra_meta["catalogBookId"] = catalog_book_id
             effective_site = site or self.browser.detect_site()
@@ -2305,6 +2434,7 @@ class CatalogManager:
 
         target_width = int(req.width if req.width is not None else self.browser.display["width"])
         target_height = int(req.height if req.height is not None else self.browser.display["height"])
+        target_scale = float(self.browser.display.get("fontScale", DEFAULT_FONT_SCALE))
 
         # Return an already-complete (or actively capturing) matching job immediately.
         for m in self.capture.list_manifests():
@@ -2314,9 +2444,13 @@ class CatalogManager:
             )
             if not same_book:
                 continue
+            if not bool(m.get("cleanReader", False)):
+                continue
             if bool(m.get("encrypted", False)) != want_encrypted:
                 continue
             if int(m.get("width", 0)) != target_width or int(m.get("height", 0)) != target_height:
+                continue
+            if abs(float(m.get("fontScale", 1.0)) - target_scale) >= 0.02:
                 continue
             if want_encrypted and recipient_sha256:
                 m_sha = (m.get("bce") or {}).get("recipientPubKeySha256")
@@ -2340,6 +2474,7 @@ class CatalogManager:
             await self.browser.navigate(str(open_url))
             if CATALOG_PREPARE_SETTLE_S > 0:
                 await asyncio.sleep(CATALOG_PREPARE_SETTLE_S)
+            await self.browser.apply_clean_reader_mode(dismiss_chrome=True)
 
         turn_method = self.browser.get_site_turn_method(target_book.get("site"))
         return await self.capture.start_capture(
