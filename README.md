@@ -37,10 +37,15 @@ Self-hosted persistent **Playwright/Chromium** e-reader bridge with **BCE1 end-t
    ```bash
    docker compose -p carrelcast -f docker-compose.yml up -d --build
    ```
-3. Expose cleanly over Tailscale HTTPS:
-   ```bash
-   tailscale serve --bg --https=8780 http://127.0.0.1:8780
-   ```
+3. Expose over HTTPS (choose one or both):
+   * **Tailscale Serve (private tailnet only):**
+     ```bash
+     tailscale serve --bg --https=8780 http://127.0.0.1:8780
+     ```
+   * **Cloudflare Tunnel (public HTTPS — Bearer token required):**
+     1. Set a strong random `REMOTE_READER_TOKEN` (`openssl rand -hex 32`) in `/mnt/user/appdata/carrelcast/.env` before exposing the service.
+     2. Set `BRIDGE_BIND_HOST=<host-lan-ip>` (so `cloudflared` on Docker bridge can reach port `8780` without colliding with Tailscale Serve on your tailnet IP) and recreate the container with `--env-file /mnt/user/appdata/carrelcast/.env`.
+     3. Route `https://carrelcast.example.com` → `http://<host-lan-ip>:8780` in your Cloudflare Tunnel and configure that HTTPS URL + Bearer token in Bluecarrel.
 
 ## Running Tests Locally
 
